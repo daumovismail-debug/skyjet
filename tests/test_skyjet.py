@@ -94,7 +94,7 @@ class TestLocalRouter(unittest.TestCase):
             rw = check_voice_guard(wake, guard_state="locked", codeword="комета")
             self.assertEqual(rw["guard_state"], "awaiting_codeword", f"Failed wake: {wake}")
 
-        for cw in ("Комета", "кометой", "камета"):
+        for cw in ("Комета", "кометой", "камета", "ко мне это"):
             rc = check_voice_guard(cw, guard_state="awaiting_codeword", codeword="комета")
             self.assertEqual(rc["guard_state"], "unlocked", f"Failed codeword: {cw}")
 

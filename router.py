@@ -110,19 +110,29 @@ LOCK_PHRASE_RE = re.compile(
 )
 
 
+CODEWORD_STT_ALIASES: Dict[str, List[str]] = {
+    "комета": ["ко мне это", "ко мне", "камета", "коммент", "кометой", "комету", "комете", "кометах"],
+    "кварц": ["кварт", "кварца", "кварцем"],
+    "импульс": ["импульса", "импульсом", "импус"],
+    "север": ["севера", "севером", "севере"],
+}
+
+
 def _matches_codeword(norm_text: str, secret: str) -> bool:
-    """Match codeword even with Russian case endings or 1-char STT typos (комета/кометой/камета)."""
+    """Match codeword even with Russian case endings or common iOS STT slips (e.g. 'ко мне это' -> 'комета')."""
     if not secret or not norm_text:
         return False
     if norm_text == secret or secret in norm_text:
         return True
+    for alias in CODEWORD_STT_ALIASES.get(secret, []):
+        if alias in norm_text:
+            return True
     stem = secret[:-1] if len(secret) >= 5 else secret
     words = norm_text.split()
     for w in words:
         if len(stem) >= 4 and w.startswith(stem):
             return True
         if abs(len(w) - len(secret)) <= 1 and len(secret) >= 4:
-            # Simple 1-edit-distance check for STT slips like камета/комета
             diffs = sum(1 for a, b in zip(w, secret) if a != b) + abs(len(w) - len(secret))
             if diffs <= 1:
                 return True

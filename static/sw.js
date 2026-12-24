@@ -1,4 +1,4 @@
-const CACHE_NAME = "skyjet-v2";
+const CACHE_NAME = "skyjet-v3";
 const ASSETS = ["/", "/styles.css", "/app.js", "/manifest.json", "/icon.svg"];
 
 self.addEventListener("install", (event) => {

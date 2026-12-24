@@ -423,12 +423,16 @@
         $("liveTranscript").textContent = transcript;
       }
 
-      // Fast-path: if awaiting codeword, check ALL recognition alternatives immediately!
+      // Fast-path: if awaiting codeword, check ALL recognition alternatives (including iOS slips like "ко мне это")
       if (state.guardState === "awaiting_codeword" && allAlts.length) {
         const secret = (state.codeword || "комета").toLowerCase();
         const stem = secret.length >= 5 ? secret.slice(0, -1) : secret;
+        const extraAliases = secret === "комета" ? ["ко мне это", "ко мне", "камета", "коммент"] : [];
         const matched = allAlts.find(
-          (alt) => alt.includes(secret) || (stem.length >= 4 && alt.includes(stem))
+          (alt) =>
+            alt.includes(secret) ||
+            (stem.length >= 4 && alt.includes(stem)) ||
+            extraAliases.some((a) => alt.includes(a))
         );
         if (matched) {
           try { rec.stop(); } catch (_) {}
@@ -485,11 +489,16 @@
 
   function stopListening() {
     clearTimeout(silenceTimer);
+    const pending = activeHeardText.trim();
     if (recognition) {
       const cur = recognition;
-      try { cur.stop(); } catch (_) {}
-    } else {
-      setListeningUI(false);
+      recognition = null;
+      try { cur.onstart = cur.onresult = cur.onerror = cur.onend = null; cur.stop(); } catch (_) {}
+    }
+    setListeningUI(false);
+    if (pending) {
+      activeHeardText = "";
+      sendCommand(pending);
     }
   }
 
