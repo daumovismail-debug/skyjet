@@ -327,11 +327,11 @@ class TestLiveHTTPServer(unittest.TestCase):
 
         st1, d1 = self._post_json(
             "/api/shortcut",
-            {"text": "Открой WhatsApp, и напиши маме Привет", "contacts": [{"name": "Мама", "phone": "+79991112233"}]},
+            {"text": "Отправь маме в WhatsApp Привет"},
         )
         self.assertEqual(st1, 200)
         self.assertEqual(d1["action"], "send_whatsapp")
-        self.assertEqual(d1["target"], "Мама")
+        self.assertEqual(d1["target_query"], "Мам")
         self.assertEqual(d1["message"], "Привет")
         self.assertTrue(d1["continue_loop"])
 

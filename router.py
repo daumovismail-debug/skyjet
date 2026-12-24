@@ -659,6 +659,39 @@ def route_local_command(
     return result
 
 
+def _russian_contact_query(raw_name: str) -> str:
+    """Convert Russian inflected name ('маме', 'папе', 'Артёму') into a Contact search stem ('Мам', 'Пап', 'Артём')."""
+    w = _normalize(raw_name)
+    if not w:
+        return ""
+    known = {
+        "маме": "Мам",
+        "маму": "Мам",
+        "мама": "Мам",
+        "мамочке": "Мамочк",
+        "папе": "Пап",
+        "папу": "Пап",
+        "папа": "Пап",
+        "брату": "Брат",
+        "брата": "Брат",
+        "сестре": "Сестр",
+        "сестру": "Сестр",
+        "жене": "Жен",
+        "мужу": "Муж",
+        "другу": "Друг",
+    }
+    if w in known:
+        return known[w]
+    # Strip common Russian dative/accusative endings so Contacts 'Name contains' finds the contact
+    if len(w) >= 5 and w.endswith(("ому", "ему")):
+        stem = w[:-3]
+    elif len(w) >= 4 and w[-1] in ("е", "у", "ю", "и", "а", "я"):
+        stem = w[:-1]
+    else:
+        stem = w
+    return stem[:1].upper() + stem[1:]
+
+
 def route_ios_shortcut_action(
     raw_text: str,
     contacts: Optional[List[Dict[str, Any]]] = None,
@@ -675,6 +708,7 @@ def route_ios_shortcut_action(
         reply: str,
         *,
         target: str = "",
+        target_query: str = "",
         phone: str = "",
         message: str = "",
         app: str = "",
@@ -687,6 +721,7 @@ def route_ios_shortcut_action(
             "action": action,
             "reply": reply,
             "target": target,
+            "target_query": target_query or (_russian_contact_query(target) if target else ""),
             "phone": phone,
             "message": message,
             "app": app,
