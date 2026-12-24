@@ -373,6 +373,7 @@ class SkyJetHandler(BaseHTTPRequestHandler):
             platform=platform,
             macros=all_macros,
             contacts=contacts,
+            shortcut_send=bool(body.get("shortcutSend")),
         )
         if local_result is not None:
             habit_info = record_habit(

@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
+import xml.etree.ElementTree as ET
 from typing import Any, Dict, List, Optional
 
 
@@ -29,11 +32,57 @@ SYSTEM_PROMPT = """Ты — SkyJet, сверхбыстрый голосовой 
 }
 
 Правила:
-- Если пользователь спрашивает «загугли что означает...» или задаёт любой вопрос — СРАЗУ дай понятный короткий ответ голосом в "reply" (1-3 предложения), а ссылку в Google добавляй в "actions" с "optional": true, чтобы не выкидывать пользователя из приложения.
+- Если пользователь просит «загугли ...», «найди ...», «посмотри ...» или задаёт любой вопрос — СРАЗУ прочитай приложенные результаты из интернета (если есть) и дай чёткий, живой, короткий ответ голосом в "reply" (1-3 предложения), чтобы пользователю НЕ пришлось самому читать браузер. Ссылку в Google добавляй только с "optional": true.
 - Если пользователь просит открыть приложение и написать кому-то — используй контакты из контекста, если они указаны, и верни действие open_url (https://wa.me/... или https://t.me/... или whatsapp://send?text=...).
 - Если действие не требуется (просто вопрос), верни "actions": [].
 - Используй iOS URL-схемы (tg://, whatsapp://, youtube://, maps://?q=..., shortcuts://run-shortcut?name=...) когда пользователь просит открыть приложение или выполнить системное действие на iPhone.
 """
+
+
+def fetch_live_web_context(query: str, timeout: int = 4) -> List[str]:
+    """Fetch live Russian snippets from Wikipedia RU + Google News RSS (free, no extra API key)."""
+    clean_q = re.sub(
+        r"^(?:открой\s+)?(?:загугли|погугли|найди|поищи|посмотри|узнай|гугл)\s+"
+        r"(?:в\s+гугле\s+|в\s+интернете\s+|в\s+браузере\s+)?",
+        "",
+        (query or "").strip(),
+        flags=re.IGNORECASE,
+    ).strip()
+    if not clean_q:
+        return []
+
+    snippets: List[str] = []
+    # 1. Wikipedia RU search (great for definitions, concepts, people, places)
+    try:
+        wiki_q = re.sub(r"^(?:что\s+(?:это\s+)?означает|что\s+значит|что\s+такое|кто\s+такой)\s+(?:слово\s+)?", "", clean_q, flags=re.IGNORECASE).strip() or clean_q
+        url = "https://ru.wikipedia.org/w/api.php?" + urllib.parse.urlencode(
+            {"action": "query", "list": "search", "srsearch": wiki_q, "format": "json", "srlimit": 2, "utf8": 1}
+        )
+        req = urllib.request.Request(url, headers={"User-Agent": "SkyJetVoice/2.2"})
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            items = json.loads(r.read().decode("utf-8", "ignore")).get("query", {}).get("search", [])
+        for item in items:
+            txt = re.sub(r"<[^>]+>", "", str(item.get("snippet") or "")).strip()
+            if txt:
+                snippets.append(f"Wikipedia ({item.get('title')}): {txt}")
+    except Exception:
+        pass
+
+    # 2. Google News RU RSS (great for fresh events, rates, news, current info)
+    try:
+        url = "https://news.google.com/rss/search?" + urllib.parse.urlencode(
+            {"q": clean_q, "hl": "ru", "gl": "RU", "ceid": "RU:ru"}
+        )
+        req = urllib.request.Request(url, headers={"User-Agent": "SkyJetVoice/2.2"})
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            root = ET.fromstring(r.read())
+        for el in root.findall(".//item/title")[:3]:
+            if el.text:
+                snippets.append(f"Новости: {el.text.strip()}")
+    except Exception:
+        pass
+
+    return snippets[:5]
 
 
 def parse_gemini_json(raw_text: str) -> Dict[str, Any]:
@@ -186,7 +235,18 @@ def ask_gemini(
             for c in contacts[:20]
         )
         contact_hint = f" [Контакты пользователя: {summary}]"
-    contents.append({"role": "user", "parts": [{"text": f"[Устройство: {platform}]{contact_hint} {text}"}]})
+
+    web_hint = ""
+    if re.search(
+        r"\b(?:загугли|погугли|найди|поищи|посмотри|узнай|означает|значит|что такое|новости|курс|погода|сегодня|кто такой)\b",
+        text,
+        flags=re.IGNORECASE,
+    ):
+        web_items = fetch_live_web_context(text)
+        if web_items:
+            web_hint = " [Свежие данные из интернета: " + " | ".join(web_items) + "]"
+
+    contents.append({"role": "user", "parts": [{"text": f"[Устройство: {platform}]{contact_hint}{web_hint} {text}"}]})
 
     payload = {
         "systemInstruction": {"parts": [{"text": SYSTEM_PROMPT}]},

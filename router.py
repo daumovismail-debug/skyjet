@@ -272,6 +272,7 @@ def route_local_command(
     platform: str = "ios",
     macros: Optional[List[Dict[str, Any]]] = None,
     contacts: Optional[List[Dict[str, Any]]] = None,
+    shortcut_send: bool = False,
 ) -> Optional[Dict[str, Any]]:
     """Try to resolve a command locally without any network/LLM latency."""
     start = time.perf_counter()
@@ -379,15 +380,16 @@ def route_local_command(
                 "needs_confirmation": False,
             }
 
-    # 6. Google / Web search — ONLY for explicit navigation/search, NOT knowledge questions ("что означает...", "почему...")
+    # 6. Explicit browser navigation ONLY ("открой в браузере <url/query>");
+    # "загугли ...", "найди ...", "открой загугли ..." fall through to Gemini + live web reading
+    # so SkyJet reads the web itself and speaks the answer aloud without kicking the user out!
     if result is None:
         search_match = re.search(
-            r"^(?:найди|поищи|загугли|гугл|search|google|открой\s+в\s+браузере|зайди\s+в\s+браузер\s+и\s+(?:найди|открой))\s+(?:в\s+гугле\s+|в\s+интернете\s+)?(.+)",
+            r"^(?:открой\s+в\s+браузере|зайди\s+в\s+браузер\s+и\s+(?:найди|открой))\s+(.+)",
             norm,
         )
         if search_match:
             query = search_match.group(1).strip()
-            # Knowledge questions ("загугли что означает...", "найди что такое...", "почему...") go to Gemini so SkyJet answers aloud!
             is_question = bool(
                 re.search(
                     r"\b(?:что\s+(?:это\s+)?означает|что\s+значит|что\s+такое|кто\s+такой|почему|зачем|как\s+работает|объясни|расскажи)\b",
@@ -581,8 +583,14 @@ def route_local_command(
                 }
             else:
                 phone = re.sub(r"[^\d]", "", str(contact.get("phone") or "")) if contact else ""
+                recipient_label = contact["name"] if contact else target_raw
                 encoded = urllib.parse.quote(body_text)
-                if phone:
+                if shortcut_send:
+                    payload_text = f"{phone or recipient_label}|{body_text}"
+                    url = _shortcut_url("SkyJet Send", payload_text)
+                    label = f"Авто-отправка WhatsApp ({recipient_label})"
+                    reply = f"Отправляю в WhatsApp для {recipient_label}: «{body_text}» через быструю команду."
+                elif phone:
                     url = f"https://wa.me/{phone}?text={encoded}"
                     label = f"Открыть WhatsApp ({contact['name']})"
                     reply = f"Открываю WhatsApp для {contact['name']} с текстом «{body_text}»."
@@ -597,7 +605,7 @@ def route_local_command(
                     "engine": "local",
                     "intent": "whatsapp_contact_message",
                     "reply": reply,
-                    "actions": [{"type": "open_url", "url": url, "label": label}],
+                    "actions": [{"type": "run_shortcut" if shortcut_send else "open_url", "url": url, "label": label}],
                     "needs_confirmation": False,
                 }
 

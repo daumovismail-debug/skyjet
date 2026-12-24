@@ -11,6 +11,7 @@
     apiKey: localStorage.getItem("skyjet_api_key") || "",
     autoOpen: localStorage.getItem("skyjet_auto_open") !== "false",
     tts: localStorage.getItem("skyjet_tts") !== "false",
+    shortcutSend: localStorage.getItem("skyjet_shortcut_send") === "true",
     notes: JSON.parse(localStorage.getItem("skyjet_notes") || "[]"),
     contacts: JSON.parse(localStorage.getItem("skyjet_contacts") || "[]"),
     pendingCommand: "",
@@ -319,6 +320,7 @@
           guardState: state.guardState,
           codeword: state.codeword,
           contacts: state.contacts,
+          shortcutSend: state.shortcutSend,
           history: state.history.slice(-6),
         }),
       });
@@ -376,6 +378,7 @@
           guardState: state.guardState,
           codeword: state.codeword,
           contacts: state.contacts,
+          shortcutSend: state.shortcutSend,
           history: state.history.slice(-6),
         }),
       });
@@ -814,6 +817,7 @@
       $("apiKeyInput").value = state.apiKey;
       $("autoOpenToggle").checked = state.autoOpen;
       $("ttsToggle").checked = state.tts;
+      if ($("shortcutSendToggle")) $("shortcutSendToggle").checked = state.shortcutSend;
       $("settingsModal").classList.remove("hidden");
     });
 
@@ -865,12 +869,14 @@
       state.apiKey = $("apiKeyInput").value.trim();
       state.autoOpen = $("autoOpenToggle").checked;
       state.tts = $("ttsToggle").checked;
+      if ($("shortcutSendToggle")) state.shortcutSend = $("shortcutSendToggle").checked;
       localStorage.setItem("skyjet_codeword", state.codeword);
       localStorage.setItem("skyjet_guard_enabled", String(state.guardEnabled));
       localStorage.setItem("skyjet_voice_uri", state.voiceURI);
       localStorage.setItem("skyjet_api_key", state.apiKey);
       localStorage.setItem("skyjet_auto_open", String(state.autoOpen));
       localStorage.setItem("skyjet_tts", String(state.tts));
+      localStorage.setItem("skyjet_shortcut_send", String(state.shortcutSend));
       if (!state.guardEnabled) state.guardState = "unlocked";
       updateGuardUI();
       $("settingsModal").classList.add("hidden");
@@ -901,7 +907,14 @@
 
   function handleAutoWakeParam() {
     const params = new URLSearchParams(window.location.search);
-    if (params.get("wake") === "1" && state.guardEnabled) {
+    const wake = params.get("wake");
+    if (wake === "listen") {
+      state.guardState = "unlocked";
+      updateGuardUI();
+      $("liveTranscript").textContent = "Готово! Нажми на сферу для следующей команды.";
+      return;
+    }
+    if (wake === "1" && state.guardEnabled) {
       state.guardState = "awaiting_codeword";
       updateGuardUI();
       $("liveTranscript").textContent = "Назовите кодовое слово...";

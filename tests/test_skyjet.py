@@ -143,9 +143,15 @@ class TestLocalRouter(unittest.TestCase):
         self.assertIsNotNone(tg_msg)
         self.assertIn("t.me/mama_tg", tg_msg["actions"][0]["url"])
 
-        # Knowledge question "загугли что означает..." must fall through to Gemini to answer aloud!
-        q_res = route_local_command("Загугли что означает квантовая запутанность")
-        self.assertIsNone(q_res)
+        # Knowledge & "загугли..." questions must fall through to Gemini + live web reading!
+        for q in ("Загугли что означает квантовая запутанность", "Открой загугли что означает слово комета"):
+            self.assertIsNone(route_local_command(q), f"Should go to Gemini: {q}")
+
+        # Shortcut auto-send WhatsApp mode
+        wa_sc = route_local_command("Открой WhatsApp напиши маме Привет", contacts=contacts, shortcut_send=True)
+        self.assertIsNotNone(wa_sc)
+        self.assertEqual(wa_sc["actions"][0]["type"], "run_shortcut")
+        self.assertIn("SkyJet%20Send", wa_sc["actions"][0]["url"])
 
 
 class TestGeminiClient(unittest.TestCase):
