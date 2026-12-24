@@ -1,0 +1,144 @@
+"""SkyJet Gemini Flash client using only Python standard library."""
+
+from __future__ import annotations
+
+import json
+import os
+import time
+import urllib.error
+import urllib.request
+from typing import Any, Dict, List, Optional
+
+
+DEFAULT_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
+
+SYSTEM_PROMPT = """Ты — SkyJet, сверхбыстрый голосовой ассистент для управления iPhone (и в будущем Mac).
+Отвечай кратко, по делу, на русском языке (1-2 коротких предложения), чтобы ответ быстро проговаривался голосом.
+
+Всегда возвращай строго JSON-объект со структурой:
+{
+  "reply": "Короткий голосовой ответ пользователю",
+  "needs_confirmation": false,
+  "actions": [
+    {"type": "open_url", "url": "https://...", "label": "Открыть ..."},
+    {"type": "run_shortcut", "name": "SkyJet Reminder", "url": "shortcuts://run-shortcut?name=SkyJet%20Reminder&input=text&text=...", "label": "Напоминание"},
+    {"type": "save_note", "text": "Текст заметки", "label": "Сохранить заметку"},
+    {"type": "start_timer", "seconds": 300, "label": "Таймер 5 мин"},
+    {"type": "copy_clipboard", "text": "Текст", "label": "Скопировать"}
+  ]
+}
+
+Правила:
+- Если действие не требуется (просто вопрос), верни "actions": [].
+- Для отправки сообщений, звонков или потенциально опасных действий ставь "needs_confirmation": true.
+- Используй iOS URL-схемы (tg://, whatsapp://, youtube://, maps://?q=..., shortcuts://run-shortcut?name=...) когда пользователь просит открыть приложение или выполнить системное действие на iPhone.
+"""
+
+
+def parse_gemini_json(raw_text: str) -> Dict[str, Any]:
+    """Safely parse JSON returned by Gemini, stripping markdown fences if any."""
+    cleaned = raw_text.strip()
+    if cleaned.startswith("```"):
+        cleaned = cleaned.strip("`")
+        if cleaned.lower().startswith("json"):
+            cleaned = cleaned[4:].strip()
+    data = json.loads(cleaned)
+    return {
+        "reply": str(data.get("reply") or "Готово."),
+        "actions": data.get("actions") if isinstance(data.get("actions"), list) else [],
+        "needs_confirmation": bool(data.get("needs_confirmation", False)),
+    }
+
+
+def ask_gemini(
+    text: str,
+    api_key: Optional[str] = None,
+    history: Optional[List[Dict[str, str]]] = None,
+    platform: str = "ios",
+    model: str = DEFAULT_MODEL,
+    timeout: int = 12,
+) -> Dict[str, Any]:
+    """Call Gemini Flash REST API and return structured SkyJet command response."""
+    start = time.perf_counter()
+    key = (api_key or os.environ.get("GEMINI_API_KEY") or "").strip()
+    if not key:
+        return {
+            "engine": "fallback",
+            "intent": "needs_api_key",
+            "reply": (
+                "Для сложных запросов нужен бесплатный ключ Gemini. "
+                "Нажми на шестерёнку в правом верхнем углу и вставь ключ из Google AI Studio. "
+                "Быстрые команды (приложения, поиск, таймер, заметки) работают сразу без ключа."
+            ),
+            "actions": [],
+            "needs_confirmation": False,
+            "latency_ms": round((time.perf_counter() - start) * 1000, 2),
+            "platform": platform,
+        }
+
+    contents: List[Dict[str, Any]] = []
+    if history:
+        for item in history[-6:]:
+            role = "model" if item.get("role") == "assistant" else "user"
+            msg = str(item.get("text") or "").strip()
+            if msg:
+                contents.append({"role": role, "parts": [{"text": msg}]})
+    contents.append({"role": "user", "parts": [{"text": f"[Устройство: {platform}] {text}"}]})
+
+    payload = {
+        "systemInstruction": {"parts": [{"text": SYSTEM_PROMPT}]},
+        "contents": contents,
+        "generationConfig": {
+            "temperature": 0.2,
+            "maxOutputTokens": 400,
+            "responseMimeType": "application/json",
+        },
+    }
+
+    url = (
+        f"https://generativelanguage.googleapis.com/v1beta/models/"
+        f"{model}:generateContent?key={key}"
+    )
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+        candidates = body.get("candidates") or []
+        parts = candidates[0]["content"]["parts"] if candidates else []
+        raw_reply = "".join(p.get("text", "") for p in parts)
+        parsed = parse_gemini_json(raw_reply)
+        parsed["engine"] = "gemini"
+        parsed["intent"] = "ai_plan"
+        parsed["model"] = model
+        parsed["latency_ms"] = round((time.perf_counter() - start) * 1000, 2)
+        parsed["platform"] = platform
+        return parsed
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="ignore")[:200]
+        return {
+            "engine": "gemini_error",
+            "intent": "error",
+            "reply": f"Ошибка Gemini API ({exc.code}). Проверь ключ в настройках.",
+            "error": detail,
+            "actions": [],
+            "needs_confirmation": False,
+            "latency_ms": round((time.perf_counter() - start) * 1000, 2),
+            "platform": platform,
+        }
+    except Exception as exc:
+        return {
+            "engine": "gemini_error",
+            "intent": "error",
+            "reply": "Не удалось связаться с Gemini. Проверь интернет или попробуй быструю команду.",
+            "error": str(exc),
+            "actions": [],
+            "needs_confirmation": False,
+            "latency_ms": round((time.perf_counter() - start) * 1000, 2),
+            "platform": platform,
+        }

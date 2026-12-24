@@ -1,0 +1,5 @@
+__pycache__/
+*.pyc
+data/*.pid
+data/*.log
+.DS_Store

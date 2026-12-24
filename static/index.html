@@ -1,0 +1,186 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, maximum-scale=1, user-scalable=no" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="SkyJet" />
+  <meta name="theme-color" content="#050816" />
+  <link rel="manifest" href="/manifest.json" />
+  <link rel="icon" href="/icon.svg" type="image/svg+xml" />
+  <link rel="apple-touch-icon" href="/icon.svg" />
+  <link rel="stylesheet" href="/styles.css" />
+  <title>SkyJet — Голосовое управление</title>
+</head>
+<body>
+  <div class="app-shell">
+    <header class="top-bar">
+      <div class="brand">
+        <img src="/icon.svg" alt="SkyJet" class="brand-icon" />
+        <div>
+          <div class="brand-title">SkyJet</div>
+          <div class="brand-sub" id="statusPill">Готов к голосу · iPhone</div>
+        </div>
+      </div>
+      <div class="top-actions">
+        <button class="icon-btn" id="lockBtn" title="Блокировка голосом">🔒</button>
+        <button class="icon-btn" id="shortcutsBtn" title="Команды iPhone">⚡</button>
+        <button class="icon-btn" id="macrosBtn" title="Привычки и авто-команды">🧠</button>
+        <button class="icon-btn" id="settingsBtn" title="Настройки">⚙️</button>
+      </div>
+    </header>
+
+    <section class="timer-bar hidden" id="timerBar">
+      <div class="timer-info">
+        <span>⏱️</span>
+        <strong id="timerText">00:00</strong>
+        <span id="timerLabel">Таймер</span>
+      </div>
+      <button class="chip-btn danger" id="timerStopBtn">Стоп</button>
+    </section>
+
+    <main class="stage">
+      <div class="orb-wrap">
+        <button class="voice-orb" id="voiceOrb" aria-label="Нажмите и говорите">
+          <span class="orb-ring ring-1"></span>
+          <span class="orb-ring ring-2"></span>
+          <span class="orb-core">
+            <span class="orb-icon" id="orbIcon">🎙️</span>
+            <span class="orb-label" id="orbLabel">Говорить</span>
+          </span>
+        </button>
+        <div class="mode-row">
+          <button class="toggle-pill" id="handsFreeBtn">🔁 Непрерывный режим: ВЫКЛ</button>
+          <span class="speed-badge hidden" id="speedBadge">⚡ 0 ms</span>
+        </div>
+      </div>
+
+      <div class="live-transcript" id="liveTranscript">
+        Скажи «Старт SkyJet» → затем назови кодовое слово (по умолчанию: Комета), чтобы открыть доступ.
+      </div>
+
+      <section class="quick-chips hidden" id="quickChips"></section>
+
+      <section class="feed" id="feed"></section>
+
+      <section class="notes-card hidden" id="notesCard">
+        <div class="card-head">
+          <span>📝 Быстрые заметки</span>
+          <button class="text-btn" id="clearNotesBtn">Очистить</button>
+        </div>
+        <ul class="notes-list" id="notesList"></ul>
+      </section>
+    </main>
+
+    <form class="composer" id="commandForm">
+      <input
+        id="commandInput"
+        type="text"
+        placeholder="Или напиши команду / вопрос..."
+        autocomplete="off"
+        enterkeyhint="send"
+      />
+      <button type="submit" class="send-btn" aria-label="Отправить">➤</button>
+    </form>
+  </div>
+
+  <!-- Settings Modal -->
+  <div class="modal hidden" id="settingsModal">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h2>Настройки SkyJet</h2>
+        <button class="icon-btn" data-close="settingsModal">✕</button>
+      </div>
+      <label class="field">
+        <span>Секретное кодовое слово (после «Старт SkyJet»)</span>
+        <input id="codewordInput" type="text" placeholder="комета" />
+        <div class="codeword-picks">
+          <button type="button" class="chip-btn" data-codeword="комета">Комета</button>
+          <button type="button" class="chip-btn" data-codeword="кварц">Кварц</button>
+          <button type="button" class="chip-btn" data-codeword="импульс">Импульс</button>
+          <button type="button" class="chip-btn" data-codeword="север">Север</button>
+        </div>
+      </label>
+      <label class="switch-row">
+        <span>Защита кодовым словом («Старт SkyJet»)</span>
+        <input id="guardToggle" type="checkbox" checked />
+      </label>
+      <label class="field">
+        <span>Постоянный голос SkyJet</span>
+        <div class="voice-row">
+          <select id="voiceSelect"></select>
+          <button type="button" class="chip-btn" id="testVoiceBtn">🔊 Тест</button>
+        </div>
+      </label>
+      <label class="field">
+        <span>Бесплатный ключ Gemini API (Google AI Studio)</span>
+        <input id="apiKeyInput" type="password" placeholder="AIza..." />
+        <small>Ключ хранится только на твоём iPhone. Быстрые команды работают и без ключа.</small>
+      </label>
+      <label class="switch-row">
+        <span>Автоматически открывать приложения и ссылки</span>
+        <input id="autoOpenToggle" type="checkbox" checked />
+      </label>
+      <label class="switch-row">
+        <span>Озвучивать ответы голосом</span>
+        <input id="ttsToggle" type="checkbox" checked />
+      </label>
+      <div class="macro-form">
+        <h3>Быстрые контакты (для «Напиши маме...»)</h3>
+        <div id="contactsList" class="macros-list"></div>
+        <input id="contactName" type="text" placeholder="Имя (напр. Мама)" />
+        <input id="contactPhone" type="tel" placeholder="Телефон для WhatsApp (напр. +79991234567)" />
+        <input id="contactTg" type="text" placeholder="Telegram @username (необязательно)" />
+        <button type="button" class="chip-btn" id="addContactBtn">+ Добавить контакт</button>
+      </div>
+      <button class="primary-btn" id="saveSettingsBtn">Сохранить настройки</button>
+    </div>
+  </div>
+
+  <!-- Habits & Auto-Commands Modal -->
+  <div class="modal hidden" id="macrosModal">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h2>🧠 Твои фразы → Автомат</h2>
+        <button class="icon-btn" data-close="macrosModal">✕</button>
+      </div>
+      <small style="color:#94a3b8">
+        Просто говори как привык — SkyJet сам считает твои частые фразы и после 3 повторов превращает их в мгновенный автомат.
+      </small>
+      <div id="habitsList" class="macros-list"></div>
+      <div class="macro-form">
+        <h3>Готовые авто-команды</h3>
+        <div id="macrosList" class="macros-list"></div>
+      </div>
+      <form id="newMacroForm" class="macro-form">
+        <h3>Добавить вручную (если нужно)</h3>
+        <input id="macroName" type="text" placeholder="Название (напр. Спорт)" required />
+        <input id="macroTrigger" type="text" placeholder="Фраза (напр. режим спорта)" required />
+        <input id="macroUrl" type="text" placeholder="Ссылка или схема (напр. spotify:// или https://...)" required />
+        <button type="submit" class="primary-btn">Добавить команду</button>
+      </form>
+    </div>
+  </div>
+
+  <!-- iOS Shortcuts Setup Modal -->
+  <div class="modal hidden" id="shortcutsModal">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h2>Супер-режим для iPhone</h2>
+        <button class="icon-btn" data-close="shortcutsModal">✕</button>
+      </div>
+      <ol class="guide-list">
+        <li>В Safari нажми <strong>«Поделиться» → «На экран Домой»</strong> — SkyJet станет как родное приложение.</li>
+        <li><strong>Запуск голосом с закрытого iPhone:</strong> в приложении «Команды» создай команду с названием <code>Старт SkyJet</code> и действием «Открыть URL» с адресом <code>&lt;адрес-сервера&gt;/?wake=1</code>. Тогда скажи <strong>«Привет Siri, Старт SkyJet»</strong> → откроется SkyJet и сразу голосом спросит кодовое слово (по умолчанию <code>Комета</code>).</li>
+        <li>Для системных команд создай в приложении «Команды» шорткаты с точными названиями:
+          <code>SkyJet Flashlight</code>, <code>SkyJet Note</code>, <code>SkyJet Reminder</code>, <code>SkyJet Screenshot</code>.
+        </li>
+      </ol>
+      <button class="primary-btn" data-close="shortcutsModal">Понятно</button>
+    </div>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

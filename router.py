@@ -1,0 +1,601 @@
+"""SkyJet fast local command router (<5ms) for iPhone (iOS) and future macOS support."""
+
+from __future__ import annotations
+
+import re
+import time
+import urllib.parse
+from typing import Any, Dict, List, Optional
+
+
+APP_SCHEMES_IOS: Dict[str, Dict[str, str]] = {
+    "telegram": {
+        "name": "Telegram",
+        "url": "tg://",
+        "aliases": "телеграм|телеграмм|телегу|тг|telegram|tg",
+    },
+    "whatsapp": {
+        "name": "WhatsApp",
+        "url": "whatsapp://",
+        "aliases": "ватсап|ватсапп|вотсап|вацап|whatsapp|wa",
+    },
+    "youtube": {
+        "name": "YouTube",
+        "url": "youtube://",
+        "aliases": "ютуб|ютьюб|youtube|yt",
+    },
+    "instagram": {
+        "name": "Instagram",
+        "url": "instagram://",
+        "aliases": "инстаграм|инста|инсту|instagram|insta",
+    },
+    "maps": {
+        "name": "Карты",
+        "url": "maps://",
+        "aliases": "карты|карта|apple maps|maps",
+    },
+    "yandex_maps": {
+        "name": "Яндекс Карты",
+        "url": "yandexmaps://",
+        "aliases": "яндекс карты|яндекс навигатор|навигатор|yandex maps",
+    },
+    "notes": {
+        "name": "Заметки",
+        "url": "mobilenotes://",
+        "aliases": "заметки|заметку|notes",
+    },
+    "calendar": {
+        "name": "Календарь",
+        "url": "calshow://",
+        "aliases": "календарь|calendar",
+    },
+    "music": {
+        "name": "Музыка",
+        "url": "music://",
+        "aliases": "музыка|музыку|apple music|music",
+    },
+    "spotify": {
+        "name": "Spotify",
+        "url": "spotify://",
+        "aliases": "спотифай|spotify",
+    },
+    "photos": {
+        "name": "Фото",
+        "url": "photos-redirect://",
+        "aliases": "фото|галерея|галерею|снимки|photos",
+    },
+    "settings": {
+        "name": "Настройки",
+        "url": "App-prefs://",
+        "aliases": "настройки|настройка|settings",
+    },
+    "mail": {
+        "name": "Почта",
+        "url": "message://",
+        "aliases": "почта|почту|mail",
+    },
+    "safari": {
+        "name": "Safari",
+        "url": "https://www.google.com",
+        "aliases": "браузер|сафари|safari",
+    },
+    "tiktok": {
+        "name": "TikTok",
+        "url": "snssdk1233://",
+        "aliases": "тикток|тик ток|tiktok",
+    },
+    "chatgpt": {
+        "name": "ChatGPT",
+        "url": "chatgpt://",
+        "aliases": "чатгпт|чат гпт|chatgpt",
+    },
+}
+
+
+def _normalize(text: str) -> str:
+    cleaned = re.sub(r"[^\w\s:+.,/?@#%-]", " ", text.lower(), flags=re.UNICODE)
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+WAKE_PHRASE_RE = re.compile(
+    r"(?:старт\s+скай\s*джет|скай\s*джет\s+старт|старт\s+sky\s*jet|sky\s*jet\s+старт|"
+    r"скай\s*джет\s+запуск|запуск\s+скай\s*джет|sky\s*jet\s+запуск|запускай\s+систему|"
+    r"старт\s+скайджет|скайджет\s+старт|скажет\s+старт)",
+    flags=re.IGNORECASE,
+)
+
+LOCK_PHRASE_RE = re.compile(
+    r"^(?:заблокируй|закрой доступ|блокировка|заблокируй систему|lock|lock skyjet)$",
+    flags=re.IGNORECASE,
+)
+
+
+def check_voice_guard(
+    raw_text: str,
+    guard_state: str = "locked",
+    codeword: str = "комета",
+    platform: str = "ios",
+) -> Optional[Dict[str, Any]]:
+    """Enforce 'Старт SkyJet' wake phrase + secret codeword before executing commands."""
+    start = time.perf_counter()
+    text = (raw_text or "").strip()
+    norm = _normalize(text)
+    secret = _normalize(codeword or "комета")
+
+    def _resp(intent: str, reply: str, new_state: str, pending_command: str = "") -> Dict[str, Any]:
+        payload: Dict[str, Any] = {
+            "engine": "local",
+            "intent": intent,
+            "reply": reply,
+            "guard_state": new_state,
+            "actions": [],
+            "needs_confirmation": False,
+            "latency_ms": round((time.perf_counter() - start) * 1000, 2),
+            "platform": platform,
+        }
+        if pending_command:
+            payload["pending_command"] = pending_command
+        return payload
+
+    if guard_state == "unlocked":
+        if LOCK_PHRASE_RE.match(norm):
+            return _resp("lock", "SkyJet заблокирован. Для запуска скажите «Старт SkyJet».", "locked")
+        return None
+
+    if guard_state == "awaiting_codeword":
+        if secret and (norm == secret or secret in norm.split() or secret in norm):
+            return _resp("unlock_success", "Доступ разрешён. SkyJet активен, слушаю вас.", "unlocked")
+        wake_m = WAKE_PHRASE_RE.search(text)
+        if wake_m:
+            tail = text[wake_m.end():].strip(" ,.:;!-")
+            return _resp("wake_challenge", "Назовите кодовое слово.", "awaiting_codeword", tail)
+        return _resp("unlock_denied", "Неверное кодовое слово. Доступ закрыт.", "locked")
+
+    # guard_state == "locked"
+    wake_m = WAKE_PHRASE_RE.search(text)
+    if wake_m:
+        tail = text[wake_m.end():].strip(" ,.:;!-")
+        return _resp("wake_challenge", "Назовите кодовое слово.", "awaiting_codeword", tail)
+    return _resp("locked", "Система заблокирована. Скажите «Старт SkyJet».", "locked")
+
+
+def _shortcut_url(name: str, text_input: str = "") -> str:
+    params = {"name": name}
+    if text_input:
+        params["input"] = "text"
+        params["text"] = text_input
+    return "shortcuts://run-shortcut?" + urllib.parse.urlencode(params, quote_via=urllib.parse.quote)
+
+
+def _match_custom_macro(norm: str, macros: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    for macro in macros:
+        trigger = _normalize(str(macro.get("trigger", "")))
+        if trigger and (norm == trigger or trigger in norm):
+            return {
+                "engine": "local",
+                "intent": "macro",
+                "reply": f"Запускаю макрос «{macro.get('name') or trigger}».",
+                "actions": macro.get("actions", []),
+                "needs_confirmation": False,
+            }
+    return None
+
+
+def _try_math(norm: str) -> Optional[Dict[str, Any]]:
+    match = re.search(
+        r"(?:сколько будет|посчитай|вычисли)?\s*(-?\d+(?:[.,]\d+)?)\s*"
+        r"(\+|\-|плюс|минус|умножить на|разделить на|поделить на|\*|x|х|/)\s*"
+        r"(-?\d+(?:[.,]\d+)?)$",
+        norm,
+    )
+    if not match:
+        return None
+    left = float(match.group(1).replace(",", "."))
+    op = match.group(2)
+    right = float(match.group(3).replace(",", "."))
+
+    if op in ("+", "плюс"):
+        res = left + right
+    elif op in ("-", "минус"):
+        res = left - right
+    elif op in ("*", "x", "х", "умножить на"):
+        res = left * right
+    elif op in ("/", "разделить на", "поделить на"):
+        if right == 0:
+            return {
+                "engine": "local",
+                "intent": "math",
+                "reply": "На ноль делить нельзя.",
+                "actions": [],
+                "needs_confirmation": False,
+            }
+        res = left / right
+    else:
+        return None
+
+    formatted = str(int(res)) if res.is_integer() else f"{res:.4f}".rstrip("0").rstrip(".")
+    return {
+        "engine": "local",
+        "intent": "math",
+        "reply": f"Получается {formatted}.",
+        "actions": [{"type": "copy_clipboard", "text": formatted, "label": f"Скопировать {formatted}"}],
+        "needs_confirmation": False,
+    }
+
+
+def _match_contact(target_word: str, contacts: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """Match Russian contact names across grammatical cases (мама -> маме/маму)."""
+    t = _normalize(target_word)
+    if not t:
+        return None
+    for c in contacts:
+        name = _normalize(str(c.get("name") or ""))
+        if not name:
+            continue
+        stem = name[:-1] if len(name) >= 4 else name
+        if t == name or (len(stem) >= 3 and t.startswith(stem)):
+            return c
+    return None
+
+
+def route_local_command(
+    raw_text: str,
+    platform: str = "ios",
+    macros: Optional[List[Dict[str, Any]]] = None,
+    contacts: Optional[List[Dict[str, Any]]] = None,
+) -> Optional[Dict[str, Any]]:
+    """Try to resolve a command locally without any network/LLM latency."""
+    start = time.perf_counter()
+    text = (raw_text or "").strip()
+    if not text:
+        return None
+
+    norm = _normalize(text)
+    result: Optional[Dict[str, Any]] = None
+
+    # 1. Custom user macros take top priority
+    if macros:
+        result = _match_custom_macro(norm, macros)
+
+    # 2. Undo / Repeat
+    if result is None and norm in ("отмени", "отмена", "назад", "undo"):
+        result = {
+            "engine": "local",
+            "intent": "undo",
+            "reply": "Отменяю последнее действие.",
+            "actions": [{"type": "undo", "label": "Отменить последнее действие"}],
+            "needs_confirmation": False,
+        }
+    elif result is None and norm in ("повтори", "ещё раз", "еще раз", "repeat"):
+        result = {
+            "engine": "local",
+            "intent": "repeat",
+            "reply": "Повторяю последнюю команду.",
+            "actions": [{"type": "repeat", "label": "Повторить команду"}],
+            "needs_confirmation": False,
+        }
+
+    # 3. Quick Timer (e.g., "таймер на 5 минут", "поставь таймер 30 секунд")
+    if result is None:
+        timer_match = re.search(
+            r"(?:таймер|засеки|timer)\s*(?:на)?\s*(\d+)\s*(секунд\w*|сек|минут\w*|мин|час\w*|sec|min|hour)?",
+            norm,
+        )
+        if timer_match:
+            amount = int(timer_match.group(1))
+            unit = timer_match.group(2) or "минут"
+            if unit.startswith(("сек", "sec")):
+                seconds = amount
+                unit_label = f"{amount} сек"
+            elif unit.startswith(("час", "hour")):
+                seconds = amount * 3600
+                unit_label = f"{amount} ч"
+            else:
+                seconds = amount * 60
+                unit_label = f"{amount} мин"
+            result = {
+                "engine": "local",
+                "intent": "timer",
+                "reply": f"Запускаю таймер на {unit_label}.",
+                "actions": [
+                    {"type": "start_timer", "seconds": seconds, "label": f"Таймер {unit_label}"},
+                ],
+                "needs_confirmation": False,
+            }
+
+    # 4. YouTube search
+    if result is None:
+        yt_match = re.search(
+            r"(?:найди|поищи|включи|открой)\s+(?:на\s+|в\s+)?(?:ютуб\w*|youtube)\s+(.+)",
+            norm,
+        )
+        if yt_match:
+            query = yt_match.group(1).strip()
+            encoded = urllib.parse.quote(query)
+            result = {
+                "engine": "local",
+                "intent": "youtube_search",
+                "reply": f"Ищу на YouTube: {query}.",
+                "actions": [
+                    {
+                        "type": "open_url",
+                        "url": f"https://www.youtube.com/results?search_query={encoded}",
+                        "label": f"YouTube: {query}",
+                    }
+                ],
+                "needs_confirmation": False,
+            }
+
+    # 5. Maps / Route search
+    if result is None:
+        map_match = re.search(
+            r"(?:построй маршрут до|маршрут до|покажи на карте|найди на карте|как доехать до)\s+(.+)",
+            norm,
+        )
+        if map_match:
+            place = map_match.group(1).strip()
+            encoded = urllib.parse.quote(place)
+            result = {
+                "engine": "local",
+                "intent": "maps_search",
+                "reply": f"Открываю маршрут: {place}.",
+                "actions": [
+                    {
+                        "type": "open_url",
+                        "url": f"maps://?q={encoded}",
+                        "fallback_url": f"https://maps.apple.com/?q={encoded}",
+                        "label": f"Карты: {place}",
+                    }
+                ],
+                "needs_confirmation": False,
+            }
+
+    # 6. Google / Web search
+    if result is None:
+        search_match = re.search(
+            r"^(?:найди|поищи|загугли|гугл|search|google)\s+(?:в\s+гугле\s+|в\s+интернете\s+)?(.+)",
+            norm,
+        )
+        if search_match:
+            query = search_match.group(1).strip()
+            encoded = urllib.parse.quote(query)
+            result = {
+                "engine": "local",
+                "intent": "web_search",
+                "reply": f"Ищу в Google: {query}.",
+                "actions": [
+                    {
+                        "type": "open_url",
+                        "url": f"https://www.google.com/search?q={encoded}",
+                        "label": f"Google: {query}",
+                    }
+                ],
+                "needs_confirmation": False,
+            }
+
+    # 7. Quick Note (saved locally + optional iOS Shortcut)
+    if result is None:
+        note_match = re.search(r"^(?:запиши|создай заметку|заметка|запомни)\s+(.+)", norm)
+        if note_match:
+            # Preserve original casing from raw_text after the trigger phrase
+            note_text = re.sub(
+                r"^(?:запиши|создай заметку|заметка|запомни)\s+",
+                "",
+                text,
+                flags=re.IGNORECASE,
+            ).strip()
+            result = {
+                "engine": "local",
+                "intent": "save_note",
+                "reply": f"Записал заметку: {note_text}.",
+                "actions": [
+                    {"type": "save_note", "text": note_text, "label": "Сохранить заметку"},
+                    {
+                        "type": "run_shortcut",
+                        "name": "SkyJet Note",
+                        "url": _shortcut_url("SkyJet Note", note_text),
+                        "label": "В Apple Заметки (Shortcut)",
+                        "optional": True,
+                    },
+                ],
+                "needs_confirmation": False,
+            }
+
+    # 8. Reminder via iOS Shortcut
+    if result is None:
+        rem_match = re.search(r"^(?:напомни|создай напоминание|напоминание)\s+(.+)", norm)
+        if rem_match:
+            rem_text = re.sub(
+                r"^(?:напомни|создай напоминание|напоминание)\s+",
+                "",
+                text,
+                flags=re.IGNORECASE,
+            ).strip()
+            result = {
+                "engine": "local",
+                "intent": "reminder",
+                "reply": f"Создаю напоминание: {rem_text}.",
+                "actions": [
+                    {"type": "save_note", "text": f"⏰ {rem_text}", "label": "Сохранить в SkyJet"},
+                    {
+                        "type": "run_shortcut",
+                        "name": "SkyJet Reminder",
+                        "url": _shortcut_url("SkyJet Reminder", rem_text),
+                        "label": "Создать в Apple Напоминаниях",
+                    },
+                ],
+                "needs_confirmation": False,
+            }
+
+    # 9. System iOS Shortcut controls (flashlight, screenshot, wifi, low power)
+    if result is None:
+        if any(k in norm for k in ("фонарик", "flashlight")):
+            mode = "off" if any(w in norm for w in ("выключи", "убери", "off")) else "on"
+            result = {
+                "engine": "local",
+                "intent": "ios_shortcut",
+                "reply": "Выключаю фонарик." if mode == "off" else "Включаю фонарик.",
+                "actions": [
+                    {
+                        "type": "run_shortcut",
+                        "name": "SkyJet Flashlight",
+                        "url": _shortcut_url("SkyJet Flashlight", mode),
+                        "label": f"Фонарик ({mode})",
+                    }
+                ],
+                "needs_confirmation": False,
+            }
+        elif any(k in norm for k in ("скриншот", "снимок экрана", "screenshot")):
+            result = {
+                "engine": "local",
+                "intent": "ios_shortcut",
+                "reply": "Делаю скриншот через быструю команду.",
+                "actions": [
+                    {
+                        "type": "run_shortcut",
+                        "name": "SkyJet Screenshot",
+                        "url": _shortcut_url("SkyJet Screenshot"),
+                        "label": "Скриншот (Shortcut)",
+                    }
+                ],
+                "needs_confirmation": False,
+            }
+
+    # 10. Phone call / SMS / WhatsApp draft (requires confirmation for safety)
+    if result is None:
+        call_match = re.search(r"^(?:позвони|набери|call)\s+(\+?[\d\s\-()]{5,})", text, flags=re.IGNORECASE)
+        if call_match:
+            phone = re.sub(r"[^\d+]", "", call_match.group(1))
+            result = {
+                "engine": "local",
+                "intent": "call",
+                "reply": f"Подготовил звонок на {phone}. Подтверди запуск.",
+                "actions": [{"type": "open_url", "url": f"tel:{phone}", "label": f"Позвонить {phone}"}],
+                "needs_confirmation": True,
+            }
+
+    if result is None:
+        wa_match = re.search(
+            r"^(?:напиши|отправь)\s+(?:в\s+)?(?:ватсап\w*|whatsapp)\s+(\+?[\d\-()]{6,})\s+(.+)",
+            text,
+            flags=re.IGNORECASE,
+        )
+        if wa_match:
+            phone = re.sub(r"[^\d]", "", wa_match.group(1))
+            msg = wa_match.group(2).strip()
+            encoded = urllib.parse.quote(msg)
+            result = {
+                "engine": "local",
+                "intent": "whatsapp_message",
+                "reply": f"Подготовил сообщение в WhatsApp: «{msg}». Подтверди отправку.",
+                "actions": [
+                    {
+                        "type": "open_url",
+                        "url": f"https://wa.me/{phone}?text={encoded}",
+                        "label": f"Открыть WhatsApp ({phone})",
+                    }
+                ],
+                "needs_confirmation": True,
+            }
+
+    # 10b. Named contact messaging ("Напиши маме в ватсап привет", "Напиши маме я уже еду", "Напиши в телеграм маме ...")
+    if result is None:
+        msg_match = re.search(
+            r"^(?:напиши|отправь(?:\s+сообщение)?)\s+"
+            r"(?:(?:в\s+)?(?P<app1>ватсап\w*|whatsapp|телеграм\w*|тг|telegram)\s+)?"
+            r"(?P<target>[а-яёa-z0-9_@-]{2,24})\s+"
+            r"(?:(?:в\s+)?(?P<app2>ватсап\w*|whatsapp|телеграм\w*|тг|telegram)\s+)?"
+            r"(?P<bodytext>.+)",
+            text,
+            flags=re.IGNORECASE,
+        )
+        if msg_match:
+            app_raw = (msg_match.group("app1") or msg_match.group("app2") or "whatsapp").lower()
+            target_raw = msg_match.group("target").strip()
+            body_text = re.sub(r"\s+и\s+отправь$", "", msg_match.group("bodytext").strip(), flags=re.IGNORECASE)
+            contact = _match_contact(target_raw, contacts or [])
+            is_tg = any(k in app_raw for k in ("телеграм", "тг", "telegram"))
+
+            if is_tg:
+                handle = (contact.get("telegram") if contact else "") or (
+                    target_raw if target_raw.startswith("@") else ""
+                )
+                handle = handle.lstrip("@")
+                encoded = urllib.parse.quote(body_text)
+                if handle:
+                    url = f"https://t.me/{handle}?text={encoded}"
+                    label = f"Отправить в Telegram (@{handle})"
+                else:
+                    url = f"tg://msg?text={encoded}"
+                    label = f"Открыть Telegram ({target_raw})"
+                result = {
+                    "engine": "local",
+                    "intent": "telegram_message",
+                    "reply": f"Подготовил сообщение в Telegram для {contact['name'] if contact else target_raw}: «{body_text}».",
+                    "actions": [{"type": "open_url", "url": url, "label": label}],
+                    "needs_confirmation": True,
+                }
+            else:
+                phone = re.sub(r"[^\d]", "", str(contact.get("phone") or "")) if contact else ""
+                encoded = urllib.parse.quote(body_text)
+                if phone:
+                    url = f"https://wa.me/{phone}?text={encoded}"
+                    label = f"Открыть WhatsApp ({contact['name']})"
+                    reply = f"Подготовил сообщение в WhatsApp для {contact['name']}: «{body_text}». Нажми для отправки."
+                else:
+                    url = f"whatsapp://send?text={encoded}"
+                    label = f"Открыть WhatsApp ({target_raw})"
+                    reply = (
+                        f"Контакт «{target_raw}» ещё не добавлен в ⚙️ Контакты. "
+                        f"Открою WhatsApp с текстом «{body_text}»."
+                    )
+                result = {
+                    "engine": "local",
+                    "intent": "whatsapp_contact_message",
+                    "reply": reply,
+                    "actions": [{"type": "open_url", "url": url, "label": label}],
+                    "needs_confirmation": True,
+                }
+
+    # 11. Open URL directly
+    if result is None:
+        url_match = re.search(r"(?:открой|перейди на|open)\s+((?:https?://)?[a-z0-9.-]+\.[a-z]{2,}(?:/\S*)?)", norm)
+        if url_match:
+            target = url_match.group(1)
+            if not target.startswith(("http://", "https://")):
+                target = "https://" + target
+            result = {
+                "engine": "local",
+                "intent": "open_url",
+                "reply": f"Открываю {url_match.group(1)}.",
+                "actions": [{"type": "open_url", "url": target, "label": f"Открыть {url_match.group(1)}"}],
+                "needs_confirmation": False,
+            }
+
+    # 12. Open known iPhone apps
+    if result is None and re.search(r"^(?:открой|зайди\s+в|перейди\s+в|запусти|включи|переключись\s+на|open|launch)\b", norm):
+        for app_id, info in APP_SCHEMES_IOS.items():
+            if re.search(rf"\b(?:{info['aliases']})\b", norm):
+                result = {
+                    "engine": "local",
+                    "intent": f"open_app:{app_id}",
+                    "reply": f"Открываю {info['name']}.",
+                    "actions": [
+                        {
+                            "type": "open_url",
+                            "url": info["url"],
+                            "label": f"Открыть {info['name']}",
+                        }
+                    ],
+                    "needs_confirmation": False,
+                }
+                break
+
+    # 13. Quick math
+    if result is None:
+        result = _try_math(norm)
+
+    if result is not None:
+        result["latency_ms"] = round((time.perf_counter() - start) * 1000, 2)
+        result["platform"] = platform
+    return result

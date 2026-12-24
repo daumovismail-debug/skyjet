@@ -1,0 +1,391 @@
+"""SkyJet HTTP server — hybrid fast local router + Gemini Flash backend + iPhone PWA."""
+
+from __future__ import annotations
+
+import gzip
+import json
+import mimetypes
+import os
+import threading
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any, Dict, List
+from urllib.parse import urlparse
+
+from gemini_client import DEFAULT_MODEL, ask_gemini
+from router import check_voice_guard, route_local_command
+
+
+BASE_DIR = Path(__file__).resolve().parent
+STATIC_DIR = BASE_DIR / "static"
+DATA_DIR = BASE_DIR / "data"
+MACROS_FILE = DATA_DIR / "macros.json"
+HABITS_FILE = DATA_DIR / "habits.json"
+
+_MACROS_LOCK = threading.Lock()
+_HABITS_LOCK = threading.Lock()
+
+# Start clean: no pre-baked macros to memorize; SkyJet learns from user's own speech
+DEFAULT_MACROS: List[Dict[str, Any]] = []
+AUTO_PROMOTE_THRESHOLD = 3
+
+
+def load_habits(habits_path: Path = HABITS_FILE) -> List[Dict[str, Any]]:
+    with _HABITS_LOCK:
+        if not habits_path.exists():
+            return []
+        try:
+            data = json.loads(habits_path.read_text(encoding="utf-8"))
+            return data if isinstance(data, list) else []
+        except Exception:
+            return []
+
+
+def save_habits(habits: List[Dict[str, Any]], habits_path: Path = HABITS_FILE) -> None:
+    with _HABITS_LOCK:
+        habits_path.parent.mkdir(parents=True, exist_ok=True)
+        habits_path.write_text(json.dumps(habits, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def record_habit(
+    phrase: str,
+    actions: List[Dict[str, Any]],
+    habits_path: Path = HABITS_FILE,
+    macros_path: Path = MACROS_FILE,
+) -> Dict[str, Any]:
+    """Track spoken phrase frequency and auto-promote repeated commands into instant macros."""
+    cleaned = " ".join((phrase or "").strip().split())
+    norm = cleaned.lower()
+    if not norm:
+        return {"count": 0, "auto_promoted": False}
+
+    habits = load_habits(habits_path)
+    entry = next((h for h in habits if h.get("norm") == norm), None)
+    if entry is None:
+        entry = {
+            "phrase": cleaned,
+            "norm": norm,
+            "count": 1,
+            "actions": actions or [],
+            "promoted": False,
+        }
+        habits.append(entry)
+    else:
+        entry["count"] = int(entry.get("count", 0)) + 1
+        entry["phrase"] = cleaned
+        if actions:
+            entry["actions"] = actions
+
+    auto_promoted = False
+    if entry["count"] >= AUTO_PROMOTE_THRESHOLD and entry.get("actions") and not entry.get("promoted"):
+        macros = load_macros(macros_path)
+        if not any(m.get("trigger") == norm for m in macros):
+            macros.append(
+                {
+                    "id": f"auto-{abs(hash(norm)) % 100000}",
+                    "name": f"Авто: {cleaned[:28]}",
+                    "trigger": norm,
+                    "actions": entry["actions"],
+                    "auto": True,
+                }
+            )
+            save_macros(macros, macros_path)
+        entry["promoted"] = True
+        auto_promoted = True
+
+    habits.sort(key=lambda h: int(h.get("count", 0)), reverse=True)
+    save_habits(habits[:50], habits_path)
+    return {"count": entry["count"], "auto_promoted": auto_promoted}
+
+
+def load_macros(macros_path: Path = MACROS_FILE) -> List[Dict[str, Any]]:
+    with _MACROS_LOCK:
+        if not macros_path.exists():
+            macros_path.parent.mkdir(parents=True, exist_ok=True)
+            macros_path.write_text(json.dumps(DEFAULT_MACROS, ensure_ascii=False, indent=2), encoding="utf-8")
+            return list(DEFAULT_MACROS)
+        try:
+            data = json.loads(macros_path.read_text(encoding="utf-8"))
+            return data if isinstance(data, list) else list(DEFAULT_MACROS)
+        except Exception:
+            return list(DEFAULT_MACROS)
+
+
+def save_macros(macros: List[Dict[str, Any]], macros_path: Path = MACROS_FILE) -> None:
+    with _MACROS_LOCK:
+        macros_path.parent.mkdir(parents=True, exist_ok=True)
+        macros_path.write_text(json.dumps(macros, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+class SkyJetHandler(BaseHTTPRequestHandler):
+    server_version = "SkyJet/1.0"
+    macros_path: Path = MACROS_FILE
+    habits_path: Path = HABITS_FILE
+
+    def log_message(self, format: str, *args: Any) -> None:
+        if os.environ.get("SKYJET_QUIET") != "1":
+            super().log_message(format, *args)
+
+    def _send_json(self, status: int, payload: Any) -> None:
+        raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def _read_json(self) -> Dict[str, Any]:
+        length = int(self.headers.get("Content-Length", "0") or 0)
+        if length <= 0 or length > 1_000_000:
+            return {}
+        raw = self.rfile.read(length)
+        return json.loads(raw.decode("utf-8"))
+
+    def do_OPTIONS(self) -> None:
+        self.send_response(HTTPStatus.NO_CONTENT)
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.end_headers()
+
+    def do_GET(self) -> None:
+        parsed = urlparse(self.path)
+        path = parsed.path
+
+        if path == "/api/health":
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "status": "ok",
+                    "app": "SkyJet",
+                    "version": "1.0.0",
+                    "gemini_configured": bool(os.environ.get("GEMINI_API_KEY")),
+                    "gemini_model": DEFAULT_MODEL,
+                },
+            )
+            return
+
+        if path == "/api/macros":
+            self._send_json(HTTPStatus.OK, {"macros": load_macros(self.macros_path)})
+            return
+
+        if path == "/api/habits":
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "habits": load_habits(self.habits_path),
+                    "auto_promote_threshold": AUTO_PROMOTE_THRESHOLD,
+                },
+            )
+            return
+
+        # Serve static PWA files
+        rel = "index.html" if path in ("/", "") else path.lstrip("/")
+        candidate = (STATIC_DIR / rel).resolve()
+        if not str(candidate).startswith(str(STATIC_DIR.resolve())) or not candidate.is_file():
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
+            return
+
+        mime, _ = mimetypes.guess_type(str(candidate))
+        if candidate.suffix == ".json":
+            mime = "application/manifest+json" if candidate.name == "manifest.json" else "application/json"
+        elif candidate.suffix == ".js":
+            mime = "application/javascript"
+        elif candidate.suffix == ".svg":
+            mime = "image/svg+xml"
+        content = candidate.read_bytes()
+        # Inline CSS and JS into index.html so mobile Safari loads in 1 round-trip
+        if candidate.name == "index.html":
+            html = content.decode("utf-8")
+            css_file = STATIC_DIR / "styles.css"
+            js_file = STATIC_DIR / "app.js"
+            if css_file.is_file():
+                html = html.replace(
+                    '<link rel="stylesheet" href="/styles.css" />',
+                    f"<style>{css_file.read_text(encoding='utf-8')}</style>",
+                )
+            if js_file.is_file():
+                html = html.replace(
+                    '<script src="/app.js"></script>',
+                    f"<script>{js_file.read_text(encoding='utf-8')}</script>",
+                )
+            content = html.encode("utf-8")
+
+        use_gzip = "gzip" in (self.headers.get("Accept-Encoding") or "").lower()
+        compressed = False
+        if use_gzip and len(content) > 512:
+            content = gzip.compress(content, compresslevel=6)
+            compressed = True
+
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", f"{mime or 'application/octet-stream'}; charset=utf-8")
+        if compressed:
+            self.send_header("Content-Encoding", "gzip")
+        self.send_header("Content-Length", str(len(content)))
+        self.send_header("Cache-Control", "no-cache" if candidate.name == "index.html" else "public, max-age=86400")
+        self.end_headers()
+        self.wfile.write(content)
+
+    def do_POST(self) -> None:
+        parsed = urlparse(self.path)
+        path = parsed.path
+
+        try:
+            body = self._read_json()
+        except Exception:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid JSON"})
+            return
+
+        if path == "/api/command":
+            text = str(body.get("text") or "").strip()
+            if not text:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Empty command text"})
+                return
+
+            platform = str(body.get("platform") or "ios")
+            api_key = str(body.get("apiKey") or "").strip() or None
+            history = body.get("history") if isinstance(body.get("history"), list) else []
+            client_macros = body.get("macros") if isinstance(body.get("macros"), list) else []
+            contacts = body.get("contacts") if isinstance(body.get("contacts"), list) else []
+            all_macros = client_macros + load_macros(self.macros_path)
+
+            # Layer 0: Voice Guard ("Старт SkyJet" -> codeword verification)
+            if bool(body.get("guardEnabled")):
+                guard_state = str(body.get("guardState") or "locked")
+                codeword = str(body.get("codeword") or "комета")
+                guard_result = check_voice_guard(
+                    text,
+                    guard_state=guard_state,
+                    codeword=codeword,
+                    platform=platform,
+                )
+                if guard_result is not None:
+                    self._send_json(HTTPStatus.OK, guard_result)
+                    return
+
+            # Layer 1: Ultra-fast local router (< 5ms)
+            local_result = route_local_command(
+                text,
+                platform=platform,
+                macros=all_macros,
+                contacts=contacts,
+            )
+            if local_result is not None:
+                habit_info = record_habit(
+                    text,
+                    local_result.get("actions", []),
+                    habits_path=self.habits_path,
+                    macros_path=self.macros_path,
+                )
+                local_result["habit_count"] = habit_info["count"]
+                local_result["auto_promoted"] = habit_info["auto_promoted"]
+                self._send_json(HTTPStatus.OK, local_result)
+                return
+
+            # Layer 2: Gemini Flash for complex / conversational tasks
+            ai_result = ask_gemini(text=text, api_key=api_key, history=history, platform=platform)
+            habit_info = record_habit(
+                text,
+                ai_result.get("actions", []),
+                habits_path=self.habits_path,
+                macros_path=self.macros_path,
+            )
+            ai_result["habit_count"] = habit_info["count"]
+            ai_result["auto_promoted"] = habit_info["auto_promoted"]
+            self._send_json(HTTPStatus.OK, ai_result)
+            return
+
+        if path == "/api/habits/promote":
+            phrase = str(body.get("phrase") or "").strip()
+            norm = " ".join(phrase.lower().split())
+            habits = load_habits(self.habits_path)
+            entry = next((h for h in habits if h.get("norm") == norm), None)
+            actions = body.get("actions") or (entry.get("actions") if entry else [])
+            if not norm or not actions:
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {"error": "Phrase and at least one action are required to promote"},
+                )
+                return
+            macros = load_macros(self.macros_path)
+            if not any(m.get("trigger") == norm for m in macros):
+                macros.append(
+                    {
+                        "id": f"auto-{abs(hash(norm)) % 100000}",
+                        "name": f"Авто: {phrase[:28]}",
+                        "trigger": norm,
+                        "actions": actions,
+                        "auto": True,
+                    }
+                )
+                save_macros(macros, self.macros_path)
+            if entry:
+                entry["promoted"] = True
+                save_habits(habits, self.habits_path)
+            self._send_json(HTTPStatus.OK, {"macros": macros, "habits": habits})
+            return
+
+        if path == "/api/macros":
+            name = str(body.get("name") or "").strip()
+            trigger = str(body.get("trigger") or "").strip().lower()
+            actions = body.get("actions")
+            if not name or not trigger or not isinstance(actions, list) or not actions:
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {"error": "Fields 'name', 'trigger', and non-empty 'actions' are required"},
+                )
+                return
+            macros = load_macros(self.macros_path)
+            macro_id = f"macro-{len(macros) + 1}-{abs(hash(trigger)) % 10000}"
+            new_macro = {"id": macro_id, "name": name, "trigger": trigger, "actions": actions}
+            macros.append(new_macro)
+            save_macros(macros, self.macros_path)
+            self._send_json(HTTPStatus.CREATED, {"macro": new_macro, "macros": macros})
+            return
+
+        self._send_json(HTTPStatus.NOT_FOUND, {"error": "Unknown endpoint"})
+
+    def do_DELETE(self) -> None:
+        parsed = urlparse(self.path)
+        if parsed.path.startswith("/api/macros/"):
+            macro_id = parsed.path.split("/api/macros/", 1)[1].strip()
+            macros = load_macros(self.macros_path)
+            updated = [m for m in macros if m.get("id") != macro_id]
+            save_macros(updated, self.macros_path)
+            self._send_json(HTTPStatus.OK, {"macros": updated})
+            return
+        self._send_json(HTTPStatus.NOT_FOUND, {"error": "Unknown endpoint"})
+
+
+def create_server(
+    host: str = "0.0.0.0",
+    port: int = 8080,
+    macros_path: Path = MACROS_FILE,
+    habits_path: Path = HABITS_FILE,
+) -> ThreadingHTTPServer:
+    handler_cls = type(
+        "BoundSkyJetHandler",
+        (SkyJetHandler,),
+        {"macros_path": macros_path, "habits_path": habits_path},
+    )
+    return ThreadingHTTPServer((host, port), handler_cls)
+
+
+def main() -> None:
+    host = os.environ.get("HOST", "0.0.0.0")
+    port = int(os.environ.get("PORT", "8080"))
+    server = create_server(host=host, port=port)
+    print(f"SkyJet server running on http://{host}:{port}", flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+
+
+if __name__ == "__main__":
+    main()
