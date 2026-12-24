@@ -69,7 +69,27 @@ html, body {
 
 .top-actions {
   display: flex;
+  align-items: center;
   gap: 8px;
+}
+
+.mic-pill-btn {
+  height: 38px;
+  padding: 0 11px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.mic-pill-btn.on {
+  background: rgba(52, 211, 153, 0.2);
+  border-color: var(--success);
+  color: var(--success);
 }
 
 .icon-btn {

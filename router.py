@@ -379,7 +379,7 @@ def route_local_command(
                 "needs_confirmation": False,
             }
 
-    # 6. Google / Web search (including "открой в браузере ...")
+    # 6. Google / Web search — ONLY for explicit navigation/search, NOT knowledge questions ("что означает...", "почему...")
     if result is None:
         search_match = re.search(
             r"^(?:найди|поищи|загугли|гугл|search|google|открой\s+в\s+браузере|зайди\s+в\s+браузер\s+и\s+(?:найди|открой))\s+(?:в\s+гугле\s+|в\s+интернете\s+)?(.+)",
@@ -387,20 +387,28 @@ def route_local_command(
         )
         if search_match:
             query = search_match.group(1).strip()
-            encoded = urllib.parse.quote(query)
-            result = {
-                "engine": "local",
-                "intent": "web_search",
-                "reply": f"Открываю в браузере: {query}.",
-                "actions": [
-                    {
-                        "type": "open_url",
-                        "url": f"https://www.google.com/search?q={encoded}",
-                        "label": f"Браузер: {query}",
-                    }
-                ],
-                "needs_confirmation": False,
-            }
+            # Knowledge questions ("загугли что означает...", "найди что такое...", "почему...") go to Gemini so SkyJet answers aloud!
+            is_question = bool(
+                re.search(
+                    r"\b(?:что\s+(?:это\s+)?означает|что\s+значит|что\s+такое|кто\s+такой|почему|зачем|как\s+работает|объясни|расскажи)\b",
+                    query,
+                )
+            )
+            if not is_question:
+                encoded = urllib.parse.quote(query)
+                result = {
+                    "engine": "local",
+                    "intent": "web_search",
+                    "reply": f"Открываю в браузере: {query}.",
+                    "actions": [
+                        {
+                            "type": "open_url",
+                            "url": f"https://www.google.com/search?q={encoded}",
+                            "label": f"Браузер: {query}",
+                        }
+                    ],
+                    "needs_confirmation": False,
+                }
 
     # 7. Quick Note (saved locally + optional iOS Shortcut)
     if result is None:
@@ -527,10 +535,12 @@ def route_local_command(
                 "needs_confirmation": True,
             }
 
-    # 10b. Named contact messaging ("Напиши маме в ватсап привет", "Напиши маме я уже еду", "Напиши в телеграм маме ...")
+    # 10b. Named contact messaging — including compound phrases like:
+    # "Открой WhatsApp напиши маме Привет", "Зайди в телеграм и напиши маме скоро буду", "Напиши маме Привет"
     if result is None:
         msg_match = re.search(
-            r"^(?:напиши|отправь(?:\s+сообщение)?)\s+"
+            r"^(?:(?:открой|зайди\s+в|перейди\s+в|запусти)\s+(?:(?P<pre_app>ватсап\w*|whatsapp|телеграм\w*|тг|telegram)\s+)?(?:и\s+)?)?"
+            r"(?:напиши|отправь(?:\s+сообщение)?)\s+"
             r"(?:(?:в\s+)?(?P<app1>ватсап\w*|whatsapp|телеграм\w*|тг|telegram)\s+)?"
             r"(?P<target>[а-яёa-z0-9_@-]{2,24})\s+"
             r"(?:(?:в\s+)?(?P<app2>ватсап\w*|whatsapp|телеграм\w*|тг|telegram)\s+)?"
@@ -539,8 +549,13 @@ def route_local_command(
             flags=re.IGNORECASE,
         )
         if msg_match:
-            app_raw = (msg_match.group("app1") or msg_match.group("app2") or "whatsapp").lower()
-            target_raw = msg_match.group("target").strip()
+            app_raw = (
+                msg_match.group("app1")
+                or msg_match.group("app2")
+                or msg_match.group("pre_app")
+                or "whatsapp"
+            ).lower()
+            target_raw = msg_match.group("target").strip(" ,.:;!?")
             body_text = re.sub(r"\s+и\s+отправь$", "", msg_match.group("bodytext").strip(), flags=re.IGNORECASE)
             contact = _match_contact(target_raw, contacts or [])
             is_tg = any(k in app_raw for k in ("телеграм", "тг", "telegram"))
@@ -553,16 +568,16 @@ def route_local_command(
                 encoded = urllib.parse.quote(body_text)
                 if handle:
                     url = f"https://t.me/{handle}?text={encoded}"
-                    label = f"Отправить в Telegram (@{handle})"
+                    label = f"Открыть Telegram (@{handle})"
                 else:
                     url = f"tg://msg?text={encoded}"
                     label = f"Открыть Telegram ({target_raw})"
                 result = {
                     "engine": "local",
                     "intent": "telegram_message",
-                    "reply": f"Подготовил сообщение в Telegram для {contact['name'] if contact else target_raw}: «{body_text}».",
+                    "reply": f"Открываю Telegram для {contact['name'] if contact else target_raw} с текстом «{body_text}».",
                     "actions": [{"type": "open_url", "url": url, "label": label}],
-                    "needs_confirmation": True,
+                    "needs_confirmation": False,
                 }
             else:
                 phone = re.sub(r"[^\d]", "", str(contact.get("phone") or "")) if contact else ""
@@ -570,20 +585,20 @@ def route_local_command(
                 if phone:
                     url = f"https://wa.me/{phone}?text={encoded}"
                     label = f"Открыть WhatsApp ({contact['name']})"
-                    reply = f"Подготовил сообщение в WhatsApp для {contact['name']}: «{body_text}». Нажми для отправки."
+                    reply = f"Открываю WhatsApp для {contact['name']} с текстом «{body_text}»."
                 else:
                     url = f"whatsapp://send?text={encoded}"
                     label = f"Открыть WhatsApp ({target_raw})"
                     reply = (
-                        f"Контакт «{target_raw}» ещё не добавлен в ⚙️ Контакты. "
-                        f"Открою WhatsApp с текстом «{body_text}»."
+                        f"Открываю WhatsApp с текстом «{body_text}». "
+                        f"Чтобы сразу открывался чат с «{target_raw}», добавь номер в ⚙️ Контакты."
                     )
                 result = {
                     "engine": "local",
                     "intent": "whatsapp_contact_message",
                     "reply": reply,
                     "actions": [{"type": "open_url", "url": url, "label": label}],
-                    "needs_confirmation": True,
+                    "needs_confirmation": False,
                 }
 
     # 11. Open URL directly
@@ -601,24 +616,30 @@ def route_local_command(
                 "needs_confirmation": False,
             }
 
-    # 12. Open known iPhone apps
-    if result is None and re.search(r"^(?:открой|зайди\s+в|перейди\s+в|запусти|включи|переключись\s+на|open|launch)\b", norm):
-        for app_id, info in APP_SCHEMES_IOS.items():
-            if re.search(rf"\b(?:{info['aliases']})\b", norm):
-                result = {
-                    "engine": "local",
-                    "intent": f"open_app:{app_id}",
-                    "reply": f"Открываю {info['name']}.",
-                    "actions": [
-                        {
-                            "type": "open_url",
-                            "url": info["url"],
-                            "label": f"Открыть {info['name']}",
-                        }
-                    ],
-                    "needs_confirmation": False,
-                }
-                break
+    # 12. Open known iPhone apps — ONLY for direct short commands (do NOT hijack compound multi-action requests!)
+    if result is None:
+        open_match = re.match(
+            r"^(?:открой|зайди\s+в|перейди\s+в|запусти|включи|переключись\s+на|open|launch)\s+(.+)$",
+            norm,
+        )
+        if open_match:
+            tail = open_match.group(1).strip()
+            for app_id, info in APP_SCHEMES_IOS.items():
+                if re.fullmatch(rf"(?:приложение\s+)?(?:{info['aliases']})", tail):
+                    result = {
+                        "engine": "local",
+                        "intent": f"open_app:{app_id}",
+                        "reply": f"Открываю {info['name']}.",
+                        "actions": [
+                            {
+                                "type": "open_url",
+                                "url": info["url"],
+                                "label": f"Открыть {info['name']}",
+                            }
+                        ],
+                        "needs_confirmation": False,
+                    }
+                    break
 
     # 13. Quick math
     if result is None:

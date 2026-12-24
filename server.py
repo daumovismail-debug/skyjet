@@ -386,7 +386,13 @@ class SkyJetHandler(BaseHTTPRequestHandler):
             return local_result
 
         # Layer 2: Gemini Flash for complex / conversational tasks
-        ai_result = ask_gemini(text=text, api_key=api_key, history=history, platform=platform)
+        ai_result = ask_gemini(
+            text=text,
+            api_key=api_key,
+            history=history,
+            contacts=contacts,
+            platform=platform,
+        )
         habit_info = record_habit(
             text,
             ai_result.get("actions", []),

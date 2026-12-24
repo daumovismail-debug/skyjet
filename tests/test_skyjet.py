@@ -125,12 +125,27 @@ class TestLocalRouter(unittest.TestCase):
         contacts = [{"name": "Мама", "phone": "+79991112233", "telegram": "mama_tg"}]
         wa_msg = route_local_command("Напиши маме я уже еду и отправь", contacts=contacts)
         self.assertIsNotNone(wa_msg)
-        self.assertTrue(wa_msg["needs_confirmation"])
+        self.assertFalse(wa_msg["needs_confirmation"])
         self.assertIn("wa.me/79991112233", wa_msg["actions"][0]["url"])
 
-        tg_msg = route_local_command("Напиши маме в телеграм скоро буду", contacts=contacts)
+        # Compound phrase: "Открой WhatsApp напиши маме Привет" MUST NOT be hijacked by simple open_app
+        wa_comp = route_local_command("Открой WhatsApp напиши маме Привет", contacts=contacts)
+        self.assertIsNotNone(wa_comp)
+        self.assertEqual(wa_comp["intent"], "whatsapp_contact_message")
+        self.assertIn("wa.me/79991112233", wa_comp["actions"][0]["url"])
+
+        # Even without saved contact, compound phrase keeps the message text
+        wa_no_c = route_local_command("Открой WhatsApp напиши маме Привет", contacts=[])
+        self.assertIsNotNone(wa_no_c)
+        self.assertIn("whatsapp://send?text=", wa_no_c["actions"][0]["url"])
+
+        tg_msg = route_local_command("Открой Telegram напиши маме скоро буду", contacts=contacts)
         self.assertIsNotNone(tg_msg)
         self.assertIn("t.me/mama_tg", tg_msg["actions"][0]["url"])
+
+        # Knowledge question "загугли что означает..." must fall through to Gemini to answer aloud!
+        q_res = route_local_command("Загугли что означает квантовая запутанность")
+        self.assertIsNone(q_res)
 
 
 class TestGeminiClient(unittest.TestCase):

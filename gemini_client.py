@@ -29,8 +29,9 @@ SYSTEM_PROMPT = """Ты — SkyJet, сверхбыстрый голосовой 
 }
 
 Правила:
+- Если пользователь спрашивает «загугли что означает...» или задаёт любой вопрос — СРАЗУ дай понятный короткий ответ голосом в "reply" (1-3 предложения), а ссылку в Google добавляй в "actions" с "optional": true, чтобы не выкидывать пользователя из приложения.
+- Если пользователь просит открыть приложение и написать кому-то — используй контакты из контекста, если они указаны, и верни действие open_url (https://wa.me/... или https://t.me/... или whatsapp://send?text=...).
 - Если действие не требуется (просто вопрос), верни "actions": [].
-- Для отправки сообщений, звонков или потенциально опасных действий ставь "needs_confirmation": true.
 - Используй iOS URL-схемы (tg://, whatsapp://, youtube://, maps://?q=..., shortcuts://run-shortcut?name=...) когда пользователь просит открыть приложение или выполнить системное действие на iPhone.
 """
 
@@ -148,6 +149,7 @@ def ask_gemini(
     text: str,
     api_key: Optional[str] = None,
     history: Optional[List[Dict[str, str]]] = None,
+    contacts: Optional[List[Dict[str, Any]]] = None,
     platform: str = "ios",
     model: str = DEFAULT_MODEL,
     timeout: int = 12,
@@ -177,7 +179,14 @@ def ask_gemini(
             msg = str(item.get("text") or "").strip()
             if msg:
                 contents.append({"role": role, "parts": [{"text": msg}]})
-    contents.append({"role": "user", "parts": [{"text": f"[Устройство: {platform}] {text}"}]})
+    contact_hint = ""
+    if contacts:
+        summary = ", ".join(
+            f"{c.get('name')}: тел={c.get('phone') or '-'}, tg={c.get('telegram') or '-'}"
+            for c in contacts[:20]
+        )
+        contact_hint = f" [Контакты пользователя: {summary}]"
+    contents.append({"role": "user", "parts": [{"text": f"[Устройство: {platform}]{contact_hint} {text}"}]})
 
     payload = {
         "systemInstruction": {"parts": [{"text": SYSTEM_PROMPT}]},

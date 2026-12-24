@@ -284,7 +284,12 @@
     if (!data.needs_confirmation && Array.isArray(data.actions)) {
       for (const act of data.actions) {
         if (act.optional) continue;
-        if ((act.type === "open_url" || act.type === "run_shortcut") && !state.autoOpen) continue;
+        if (act.type === "open_url" || act.type === "run_shortcut") {
+          if (!state.autoOpen) continue;
+          // Show transcript & SkyJet reply clearly for 750ms before switching to another iPhone app
+          setTimeout(() => executeAction(act), 750);
+          continue;
+        }
         executeAction(act);
       }
     }
@@ -400,9 +405,14 @@
     state.listening = active;
     const orb = $("voiceOrb");
     const meter = $("micMeter");
+    const micBtn = $("micQuickBtn");
     const core = orb.querySelector(".orb-core");
     orb.classList.toggle("listening", active);
     if (meter) meter.classList.toggle("active", active);
+    if (micBtn) {
+      micBtn.classList.toggle("on", active);
+      micBtn.textContent = active ? "🎙️ ВКЛ" : "🎙️ ВЫКЛ";
+    }
     if (!active) {
       if (core) core.style.transform = "";
       if ($("micMeterFill")) $("micMeterFill").style.width = "0%";
@@ -427,19 +437,49 @@
   let maxRecTimer = null;
   let recordingStoppedManually = false;
 
+  function resetMicStream() {
+    stopVadTimers();
+    if (mediaRecorder && mediaRecorder.state === "recording") {
+      try { mediaRecorder.ondataavailable = mediaRecorder.onstop = null; mediaRecorder.stop(); } catch (_) {}
+    }
+    mediaRecorder = null;
+    if (micStream) {
+      try { micStream.getTracks().forEach((t) => t.stop()); } catch (_) {}
+      micStream = null;
+    }
+    if (audioCtx) {
+      try { audioCtx.close(); } catch (_) {}
+      audioCtx = null;
+      analyser = null;
+    }
+    setListeningUI(false);
+  }
+
   async function ensureMicStream() {
-    if (micStream && micStream.getAudioTracks().some((t) => t.readyState === "live")) {
-      if (audioCtx && audioCtx.state === "suspended") {
+    const trackAlive =
+      micStream &&
+      micStream.getAudioTracks().some((t) => t.readyState === "live" && t.enabled && !t.muted);
+
+    if (trackAlive && audioCtx && audioCtx.state !== "closed") {
+      if (audioCtx.state === "suspended" || audioCtx.state === "interrupted") {
         try { await audioCtx.resume(); } catch (_) {}
       }
-      return micStream;
+      if (audioCtx.state === "running") {
+        return micStream;
+      }
     }
+
+    // Tear down any stale/interrupted iOS audio session and acquire a fresh live mic + analyser
+    resetMicStream();
     micStream = await navigator.mediaDevices.getUserMedia({
       audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
     });
     const AudioCtx = window.AudioContext || window.webkitAudioContext;
     if (AudioCtx) {
       audioCtx = new AudioCtx();
+      if (audioCtx.state !== "running") {
+        try { await audioCtx.resume(); } catch (_) {}
+      }
       const source = audioCtx.createMediaStreamSource(micStream);
       analyser = audioCtx.createAnalyser();
       analyser.fftSize = 512;
@@ -447,6 +487,19 @@
     }
     return micStream;
   }
+
+  // On iPhone, switching to WhatsApp/Telegram suspends the mic & AudioContext.
+  // Reset cleanly on hide so returning to SkyJet always gets a live mic + working volume bar!
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) {
+      resetMicStream();
+    } else {
+      updateGuardUI();
+    }
+  });
+  window.addEventListener("pageshow", () => {
+    resetMicStream();
+  });
 
   function pickAudioMimeType() {
     if (typeof MediaRecorder === "undefined") return "";
@@ -700,6 +753,13 @@
       if (state.listening) stopListening();
       else startListening();
     });
+
+    if ($("micQuickBtn")) {
+      $("micQuickBtn").addEventListener("click", () => {
+        if (state.listening) stopListening();
+        else startListening();
+      });
+    }
 
     $("handsFreeBtn").addEventListener("click", () => {
       state.handsFree = !state.handsFree;
