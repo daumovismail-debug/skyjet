@@ -537,15 +537,15 @@ def route_local_command(
                 "needs_confirmation": True,
             }
 
-    # 10b. Named contact messaging — including compound phrases like:
-    # "Открой WhatsApp напиши маме Привет", "Зайди в телеграм и напиши маме скоро буду", "Напиши маме Привет"
+    # 10b. Named contact messaging — handles commas/punctuation from Gemini STT like:
+    # "Открой WhatsApp, и напиши маме Привет", "Открой WhatsApp, напиши маме: привет", "Напиши маме, привет"
     if result is None:
         msg_match = re.search(
-            r"^(?:(?:открой|зайди\s+в|перейди\s+в|запусти)\s+(?:(?P<pre_app>ватсап\w*|whatsapp|телеграм\w*|тг|telegram)\s+)?(?:и\s+)?)?"
-            r"(?:напиши|отправь(?:\s+сообщение)?)\s+"
-            r"(?:(?:в\s+)?(?P<app1>ватсап\w*|whatsapp|телеграм\w*|тг|telegram)\s+)?"
-            r"(?P<target>[а-яёa-z0-9_@-]{2,24})\s+"
-            r"(?:(?:в\s+)?(?P<app2>ватсап\w*|whatsapp|телеграм\w*|тг|telegram)\s+)?"
+            r"^(?:(?:открой|зайди\s+в|перейди\s+в|запусти)\s+(?:(?P<pre_app>ватсап\w*|whatsapp|телеграм\w*|тг|telegram)[,\s]+)?(?:и[,\s]+)?)?"
+            r"(?:напиши|отправь(?:\s+сообщение)?)[,:\s]+"
+            r"(?:(?:в\s+)?(?P<app1>ватсап\w*|whatsapp|телеграм\w*|тг|telegram)[,:\s]+)?"
+            r"(?P<target>[а-яёa-z0-9_@-]{2,24})[,:\s]+"
+            r"(?:(?:в\s+)?(?P<app2>ватсап\w*|whatsapp|телеграм\w*|тг|telegram)[,:\s]+)?"
             r"(?P<bodytext>.+)",
             text,
             flags=re.IGNORECASE,
@@ -692,6 +692,7 @@ def route_ios_shortcut_action(
             "app": app,
             "url": url,
             "value": value,
+            "value_float": round(value / 100.0, 2),
             "continue_loop": continue_loop,
             "latency_ms": round((time.perf_counter() - start) * 1000, 2),
         }
@@ -751,13 +752,13 @@ def route_ios_shortcut_action(
         msg = note_match.group(1).strip()
         return _flat("note", f"Записал в заметки: {msg}.", message=msg)
 
-    # 6. Native WhatsApp / SMS auto-send (no button tap needed inside Apple Shortcuts!)
+    # 6. Native WhatsApp / SMS auto-send (handles commas/punctuation from STT cleanly!)
     msg_match = re.search(
-        r"^(?:(?:открой|зайди\s+в|перейди\s+в|запусти)\s+(?:(?P<pre_app>ватсап\w*|whatsapp|смс|sms|сообщения|телеграм\w*|тг|telegram)\s+)?(?:и\s+)?)?"
-        r"(?:напиши|отправь(?:\s+сообщение)?)\s+"
-        r"(?:(?:в\s+|по\s+)?(?P<app1>ватсап\w*|whatsapp|смс|sms|телеграм\w*|тг|telegram)\s+)?"
-        r"(?P<target>[а-яёa-z0-9_@-]{2,24})\s+"
-        r"(?:(?:в\s+|по\s+)?(?P<app2>ватсап\w*|whatsapp|смс|sms|телеграм\w*|тг|telegram)\s+)?"
+        r"^(?:(?:открой|зайди\s+в|перейди\s+в|запусти)\s+(?:(?P<pre_app>ватсап\w*|whatsapp|смс|sms|сообщения|телеграм\w*|тг|telegram)[,\s]+)?(?:и[,\s]+)?)?"
+        r"(?:напиши|отправь(?:\s+сообщение)?)[,:\s]+"
+        r"(?:(?:в\s+|по\s+)?(?P<app1>ватсап\w*|whatsapp|смс|sms|телеграм\w*|тг|telegram)[,:\s]+)?"
+        r"(?P<target>[а-яёa-z0-9_@-]{2,24})[,:\s]+"
+        r"(?:(?:в\s+|по\s+)?(?P<app2>ватсап\w*|whatsapp|смс|sms|телеграм\w*|тг|telegram)[,:\s]+)?"
         r"(?P<bodytext>.+)",
         text,
         flags=re.IGNORECASE,
@@ -791,6 +792,8 @@ def route_ios_shortcut_action(
                 app="Telegram",
                 url=url,
             )
+        encoded_wa = urllib.parse.quote(body_text)
+        wa_url = f"https://wa.me/{re.sub(r'[^0-9]', '', phone)}?text={encoded_wa}" if phone else f"whatsapp://send?text={encoded_wa}"
         return _flat(
             "send_whatsapp",
             f"Отправляю в WhatsApp для {recipient}: {body_text}.",
@@ -798,6 +801,7 @@ def route_ios_shortcut_action(
             phone=phone,
             message=body_text,
             app="WhatsApp",
+            url=wa_url,
         )
 
     # 7. Native Call

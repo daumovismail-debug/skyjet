@@ -128,11 +128,16 @@ class TestLocalRouter(unittest.TestCase):
         self.assertFalse(wa_msg["needs_confirmation"])
         self.assertIn("wa.me/79991112233", wa_msg["actions"][0]["url"])
 
-        # Compound phrase: "Открой WhatsApp напиши маме Привет" MUST NOT be hijacked by simple open_app
-        wa_comp = route_local_command("Открой WhatsApp напиши маме Привет", contacts=contacts)
-        self.assertIsNotNone(wa_comp)
-        self.assertEqual(wa_comp["intent"], "whatsapp_contact_message")
-        self.assertIn("wa.me/79991112233", wa_comp["actions"][0]["url"])
+        # Compound phrases WITH commas/colons from Gemini STT MUST work!
+        for phrase in (
+            "Открой WhatsApp напиши маме Привет",
+            "Открой WhatsApp, и напиши маме Привет",
+            "Открой WhatsApp, напиши маме: Привет",
+        ):
+            wa_comp = route_local_command(phrase, contacts=contacts)
+            self.assertIsNotNone(wa_comp, f"Failed phrase: {phrase}")
+            self.assertEqual(wa_comp["intent"], "whatsapp_contact_message")
+            self.assertIn("wa.me/79991112233", wa_comp["actions"][0]["url"])
 
         # Even without saved contact, compound phrase keeps the message text
         wa_no_c = route_local_command("Открой WhatsApp напиши маме Привет", contacts=[])
@@ -316,9 +321,13 @@ class TestLiveHTTPServer(unittest.TestCase):
         self.assertEqual(st_page, 200)
         self.assertIn("СкайДжет".encode("utf-8"), html)
 
+        st_sc, sc_bytes, _ = self._get("/SkyJet.shortcut")
+        self.assertEqual(st_sc, 200)
+        self.assertGreater(len(sc_bytes), 5000)
+
         st1, d1 = self._post_json(
             "/api/shortcut",
-            {"text": "Открой WhatsApp напиши маме Привет", "contacts": [{"name": "Мама", "phone": "+79991112233"}]},
+            {"text": "Открой WhatsApp, и напиши маме Привет", "contacts": [{"name": "Мама", "phone": "+79991112233"}]},
         )
         self.assertEqual(st1, 200)
         self.assertEqual(d1["action"], "send_whatsapp")

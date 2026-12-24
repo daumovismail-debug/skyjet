@@ -193,12 +193,15 @@ class SkyJetHandler(BaseHTTPRequestHandler):
             return
 
         mime, _ = mimetypes.guess_type(str(candidate))
+        is_binary = candidate.suffix == ".shortcut"
         if candidate.suffix == ".json":
             mime = "application/manifest+json" if candidate.name == "manifest.json" else "application/json"
         elif candidate.suffix == ".js":
             mime = "application/javascript"
         elif candidate.suffix == ".svg":
             mime = "image/svg+xml"
+        elif is_binary:
+            mime = "application/octet-stream"
         content = candidate.read_bytes()
         # Inline CSS and JS into index.html so mobile Safari loads in 1 round-trip
         if candidate.name == "index.html":
@@ -217,14 +220,18 @@ class SkyJetHandler(BaseHTTPRequestHandler):
                 )
             content = html.encode("utf-8")
 
-        use_gzip = "gzip" in (self.headers.get("Accept-Encoding") or "").lower()
+        use_gzip = (not is_binary) and ("gzip" in (self.headers.get("Accept-Encoding") or "").lower())
         compressed = False
         if use_gzip and len(content) > 512:
             content = gzip.compress(content, compresslevel=6)
             compressed = True
 
         self.send_response(HTTPStatus.OK)
-        self.send_header("Content-Type", f"{mime or 'application/octet-stream'}; charset=utf-8")
+        if is_binary:
+            self.send_header("Content-Type", mime)
+            self.send_header("Content-Disposition", f'attachment; filename="{candidate.name}"')
+        else:
+            self.send_header("Content-Type", f"{mime or 'application/octet-stream'}; charset=utf-8")
         if compressed:
             self.send_header("Content-Encoding", "gzip")
         self.send_header("Content-Length", str(len(content)))
