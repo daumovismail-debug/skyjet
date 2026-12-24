@@ -231,6 +231,65 @@
     }
   }
 
+  function handleCommandResponse(cleaned, data, totalMs) {
+    if (data.guard_state) {
+      state.guardState = data.guard_state;
+    }
+    if (data.pending_command) {
+      state.pendingCommand = data.pending_command;
+    }
+
+    if (cleaned) {
+      state.history.push({ role: "user", text: cleaned });
+    }
+    if (data.reply) {
+      state.history.push({ role: "assistant", text: data.reply });
+    }
+
+    const badge = $("speedBadge");
+    badge.classList.remove("hidden");
+    badge.textContent =
+      data.engine === "local"
+        ? `⚡ ${data.latency_ms ?? 0} ms (всего ${totalMs} ms) · Локально`
+        : `✨ ${totalMs} ms · Gemini`;
+
+    addFeedCard(cleaned || "🎤 Голос", data);
+    updateGuardUI();
+    loadHabits();
+
+    // If unlocked and a queued command was spoken with "Старт SkyJet ...", run it right away
+    if (data.intent === "unlock_success" && state.pendingCommand) {
+      const queued = state.pendingCommand;
+      state.pendingCommand = "";
+      setTimeout(() => sendCommand(queued), 200);
+      return;
+    }
+
+    const shouldAutoListen =
+      data.guard_state === "awaiting_codeword" ||
+      (state.handsFree && data.intent !== "lock");
+
+    if (data.guard_state === "awaiting_codeword") {
+      $("liveTranscript").textContent = "Говорите кодовое слово (Комета)...";
+    }
+
+    speak(data.reply, () => {
+      if (shouldAutoListen && !state.listening && micStream) {
+        setTimeout(() => {
+          if (!state.listening && micStream) startListening();
+        }, 280);
+      }
+    });
+
+    if (!data.needs_confirmation && Array.isArray(data.actions)) {
+      for (const act of data.actions) {
+        if (act.optional) continue;
+        if ((act.type === "open_url" || act.type === "run_shortcut") && !state.autoOpen) continue;
+        executeAction(act);
+      }
+    }
+  }
+
   async function sendCommand(text) {
     const cleaned = (text || "").trim();
     if (!cleaned) return;
@@ -259,58 +318,7 @@
         }),
       });
       const data = await res.json();
-      const totalMs = Math.round(performance.now() - t0);
-
-      if (data.guard_state) {
-        state.guardState = data.guard_state;
-      }
-      if (data.pending_command) {
-        state.pendingCommand = data.pending_command;
-      }
-
-      state.history.push({ role: "user", text: cleaned });
-      state.history.push({ role: "assistant", text: data.reply || "" });
-
-      const badge = $("speedBadge");
-      badge.classList.remove("hidden");
-      badge.textContent =
-        data.engine === "local"
-          ? `⚡ ${data.latency_ms} ms (всего ${totalMs} ms) · Локально`
-          : `✨ ${totalMs} ms · Gemini`;
-
-      addFeedCard(cleaned, data);
-      updateGuardUI();
-      loadHabits();
-
-      // If unlocked and a queued command was spoken with "Старт SkyJet ...", run it right away
-      if (data.intent === "unlock_success" && state.pendingCommand) {
-        const queued = state.pendingCommand;
-        state.pendingCommand = "";
-        setTimeout(() => sendCommand(queued), 200);
-        return;
-      }
-
-      // Speak reply; on iOS Safari, mic requires a direct tap after TTS, so update hint clearly
-      const isIOS = /iP(hone|ad|od)/i.test(navigator.userAgent);
-      const shouldAutoListenForCodeword = data.guard_state === "awaiting_codeword";
-      if (shouldAutoListenForCodeword) {
-        $("liveTranscript").textContent = isIOS
-          ? "Нажми на оранжевую сферу и скажи кодовое слово."
-          : "Слушаю кодовое слово...";
-      }
-      speak(data.reply, () => {
-        if (shouldAutoListenForCodeword && !state.listening && !isIOS) {
-          startListening();
-        }
-      });
-
-      if (!data.needs_confirmation && Array.isArray(data.actions)) {
-        for (const act of data.actions) {
-          if (act.optional) continue;
-          if ((act.type === "open_url" || act.type === "run_shortcut") && !state.autoOpen) continue;
-          executeAction(act);
-        }
-      }
+      handleCommandResponse(cleaned, data, Math.round(performance.now() - t0));
     } catch (err) {
       $("statusPill").textContent = "Нет связи с сервером";
       addFeedCard(cleaned, {
@@ -322,183 +330,252 @@
     }
   }
 
-  function setListeningUI(active) {
-    state.listening = active;
-    const orb = $("voiceOrb");
-    orb.classList.toggle("listening", active);
-    if (active) {
-      $("orbIcon").textContent = "🌊";
-      $("orbLabel").textContent =
-        state.guardState === "awaiting_codeword" ? "Назовите слово..." : "Слушаю...";
-      $("statusPill").textContent =
-        state.guardState === "awaiting_codeword" ? "Жду кодовое слово..." : "Слушаю тебя...";
-    } else {
-      updateGuardUI();
-    }
+  function blobToBase64(blob) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onloadend = () => {
+        const res = String(reader.result || "");
+        const comma = res.indexOf(",");
+        resolve(comma >= 0 ? res.slice(comma + 1) : res);
+      };
+      reader.onerror = reject;
+      reader.readAsDataURL(blob);
+    });
   }
 
-  let silenceTimer = null;
-  let activeHeardText = "";
-
-  function startListening() {
-    if (!SpeechRecognition) {
-      $("liveTranscript").textContent =
-        "Голосовой ввод в этом браузере недоступен — открой в Safari на iPhone или введи команду текстом ниже.";
+  async function sendVoiceBlob(blob, mimeType) {
+    if (!blob || blob.size < 300) {
+      $("liveTranscript").textContent = "Не расслышал — скажи чуть громче.";
+      updateGuardUI();
+      if (state.handsFree && micStream) {
+        setTimeout(() => { if (state.handsFree && !state.listening) startListening(); }, 450);
+      }
       return;
     }
 
-    // Stop TTS first so iOS releases the speaker audio route
+    $("statusPill").textContent = "Распознаю голос...";
+    $("liveTranscript").textContent = "⏳ Распознаю речь...";
+    const t0 = performance.now();
+
+    try {
+      const audioB64 = await blobToBase64(blob);
+      const res = await fetch("/api/voice", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          audio: audioB64,
+          mimeType: mimeType || blob.type || "audio/mp4",
+          platform: "ios",
+          apiKey: state.apiKey,
+          guardEnabled: state.guardEnabled,
+          guardState: state.guardState,
+          codeword: state.codeword,
+          contacts: state.contacts,
+          history: state.history.slice(-6),
+        }),
+      });
+      const data = await res.json();
+      const totalMs = Math.round(performance.now() - t0);
+
+      if (data.intent === "no_speech") {
+        $("liveTranscript").textContent = "Тишина — нажми и скажи команду.";
+        updateGuardUI();
+        if (state.handsFree && micStream) {
+          setTimeout(() => { if (state.handsFree && !state.listening) startListening(); }, 500);
+        }
+        return;
+      }
+
+      if (data.transcript) {
+        $("liveTranscript").textContent = `«${data.transcript}»`;
+      }
+      handleCommandResponse(data.transcript || "", data, totalMs);
+    } catch (err) {
+      $("statusPill").textContent = "Ошибка отправки голоса";
+      $("liveTranscript").textContent = "Нет связи с сервером — проверь интернет.";
+    }
+  }
+
+  function setListeningUI(active) {
+    state.listening = active;
+    const orb = $("voiceOrb");
+    const meter = $("micMeter");
+    const core = orb.querySelector(".orb-core");
+    orb.classList.toggle("listening", active);
+    if (meter) meter.classList.toggle("active", active);
+    if (!active) {
+      if (core) core.style.transform = "";
+      if ($("micMeterFill")) $("micMeterFill").style.width = "0%";
+      updateGuardUI();
+    } else {
+      $("orbIcon").textContent = "🎙️";
+      $("orbLabel").textContent =
+        state.guardState === "awaiting_codeword" ? "Кодовое слово" : "Слушаю...";
+      $("statusPill").textContent =
+        state.guardState === "awaiting_codeword" ? "Микрофон активен · жду слово" : "Микрофон активен · говорите";
+    }
+  }
+
+  // Pro Audio Recorder Engine (getUserMedia + MediaRecorder + WebAudio VAD + live level meter)
+  // 100% reliable on iPhone Safari & Standalone PWA (unlike flaky webkitSpeechRecognition)
+  let micStream = null;
+  let audioCtx = null;
+  let analyser = null;
+  let mediaRecorder = null;
+  let audioChunks = [];
+  let vadInterval = null;
+  let maxRecTimer = null;
+  let recordingStoppedManually = false;
+
+  async function ensureMicStream() {
+    if (micStream && micStream.getAudioTracks().some((t) => t.readyState === "live")) {
+      if (audioCtx && audioCtx.state === "suspended") {
+        try { await audioCtx.resume(); } catch (_) {}
+      }
+      return micStream;
+    }
+    micStream = await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+    });
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (AudioCtx) {
+      audioCtx = new AudioCtx();
+      const source = audioCtx.createMediaStreamSource(micStream);
+      analyser = audioCtx.createAnalyser();
+      analyser.fftSize = 512;
+      source.connect(analyser);
+    }
+    return micStream;
+  }
+
+  function pickAudioMimeType() {
+    if (typeof MediaRecorder === "undefined") return "";
+    const list = ["audio/webm;codecs=opus", "audio/mp4", "audio/webm", "audio/ogg;codecs=opus"];
+    for (const m of list) {
+      if (MediaRecorder.isTypeSupported && MediaRecorder.isTypeSupported(m)) return m;
+    }
+    return "";
+  }
+
+  function stopVadTimers() {
+    clearInterval(vadInterval);
+    vadInterval = null;
+    clearTimeout(maxRecTimer);
+    maxRecTimer = null;
+  }
+
+  async function startListening() {
+    // Always stop TTS first
     if ("speechSynthesis" in window) {
       try { window.speechSynthesis.cancel(); } catch (_) {}
     }
 
-    // Detach any previous recognition instance cleanly so its late events can NEVER interfere
-    if (recognition) {
-      const old = recognition;
-      recognition = null;
-      try { old.onstart = old.onresult = old.onerror = old.onend = null; old.abort(); } catch (_) {}
+    const canRecord =
+      navigator.mediaDevices &&
+      typeof navigator.mediaDevices.getUserMedia === "function" &&
+      typeof MediaRecorder !== "undefined";
+
+    if (!canRecord) {
+      $("liveTranscript").textContent =
+        "Микрофон недоступен в этом браузере — открой в Safari на iPhone или введи команду текстом.";
+      return;
     }
-    clearTimeout(silenceTimer);
-    activeHeardText = "";
 
-    const rec = new SpeechRecognition();
-    recognition = rec;
-    rec.lang = "ru-RU";
-    rec.interimResults = true;
-    rec.continuous = false;
-    rec.maxAlternatives = 3;
+    try {
+      const stream = await ensureMicStream();
+      const mimeType = pickAudioMimeType();
+      audioChunks = [];
+      recordingStoppedManually = false;
 
-    let dispatched = false;
+      const options = mimeType ? { mimeType } : {};
+      mediaRecorder = new MediaRecorder(stream, options);
 
-    const commitSpeech = (overrideText) => {
-      if (dispatched) return;
-      const heard = (overrideText || activeHeardText || "").trim();
-      if (heard) {
-        dispatched = true;
-        clearTimeout(silenceTimer);
-        activeHeardText = "";
-        sendCommand(heard);
-      }
-    };
+      mediaRecorder.ondataavailable = (e) => {
+        if (e.data && e.data.size > 0) audioChunks.push(e.data);
+      };
 
-    rec.onstart = () => {
-      if (recognition !== rec) return;
+      mediaRecorder.onstop = () => {
+        stopVadTimers();
+        const usedMime = (mediaRecorder && mediaRecorder.mimeType) || mimeType || "audio/mp4";
+        const chunks = audioChunks.slice();
+        audioChunks = [];
+        mediaRecorder = null;
+        setListeningUI(false);
+        const blob = new Blob(chunks, { type: usedMime });
+        sendVoiceBlob(blob, usedMime);
+      };
+
+      mediaRecorder.start(250);
       setListeningUI(true);
       $("liveTranscript").textContent =
         state.guardState === "awaiting_codeword"
           ? "🎙️ Говорите кодовое слово..."
-          : "🎙️ Слушаю...";
-    };
+          : "🎙️ Говорите — я слушаю...";
 
-    rec.onaudiostart = () => {
-      if (recognition !== rec) return;
-      $("statusPill").textContent =
-        state.guardState === "awaiting_codeword"
-          ? "Микрофон активен · жду слово"
-          : "Микрофон активен · говорите";
-    };
+      // Live volume visualizer + Auto-VAD (auto-stop 0.95s after user finishes speaking)
+      const dataBuf = analyser ? new Uint8Array(analyser.fftSize) : null;
+      const core = $("voiceOrb").querySelector(".orb-core");
+      const meterFill = $("micMeterFill");
+      let heardSpeech = false;
+      let silenceStart = 0;
+      const recStartedAt = Date.now();
 
-    rec.onspeechstart = () => {
-      if (recognition !== rec) return;
-      $("statusPill").textContent = "Слышу голос...";
-    };
-
-    rec.onresult = (event) => {
-      if (recognition !== rec) return;
-      // Read from index 0..length (immune to iOS Safari event.resultIndex quirks)
-      let transcript = "";
-      const allAlts = [];
-      for (let idx = 0; idx < event.results.length; idx++) {
-        const res = event.results[idx];
-        if (res && res[0] && res[0].transcript) {
-          transcript += res[0].transcript + " ";
+      vadInterval = setInterval(() => {
+        if (!state.listening || !mediaRecorder || mediaRecorder.state !== "recording") return;
+        let rms = 0;
+        if (analyser && dataBuf) {
+          analyser.getByteTimeDomainData(dataBuf);
+          let sum = 0;
+          for (let k = 0; k < dataBuf.length; k++) {
+            const v = (dataBuf[k] - 128) / 128;
+            sum += v * v;
+          }
+          rms = Math.sqrt(sum / dataBuf.length);
         }
-        for (let a = 0; a < res.length; a++) {
-          if (res[a] && res[a].transcript) allAlts.push(res[a].transcript.toLowerCase());
+
+        const pct = Math.min(100, Math.round(rms * 380));
+        if (meterFill) meterFill.style.width = `${pct}%`;
+        if (core) core.style.transform = `scale(${(1 + Math.min(0.18, rms * 0.9)).toFixed(3)})`;
+
+        const now = Date.now();
+        if (rms > 0.018) {
+          if (!heardSpeech) {
+            heardSpeech = true;
+            $("statusPill").textContent = "Слышу голос...";
+          }
+          silenceStart = 0;
+        } else if (heardSpeech) {
+          if (!silenceStart) silenceStart = now;
+          if (now - silenceStart > 950) {
+            stopListening();
+          }
+        } else if (now - recStartedAt > 5500) {
+          stopListening();
         }
-      }
-      transcript = transcript.trim();
-      if (transcript) {
-        activeHeardText = transcript;
-        $("liveTranscript").textContent = transcript;
-      }
+      }, 60);
 
-      // Fast-path: if awaiting codeword, check ALL recognition alternatives (including iOS slips like "ко мне это")
-      if (state.guardState === "awaiting_codeword" && allAlts.length) {
-        const secret = (state.codeword || "комета").toLowerCase();
-        const stem = secret.length >= 5 ? secret.slice(0, -1) : secret;
-        const extraAliases = secret === "комета" ? ["ко мне это", "ко мне", "камета", "коммент"] : [];
-        const matched = allAlts.find(
-          (alt) =>
-            alt.includes(secret) ||
-            (stem.length >= 4 && alt.includes(stem)) ||
-            extraAliases.some((a) => alt.includes(a))
-        );
-        if (matched) {
-          try { rec.stop(); } catch (_) {}
-          commitSpeech(matched);
-          return;
-        }
-      }
-
-      // Auto-finish after 1.1s of silence so iOS Safari responds fast
-      clearTimeout(silenceTimer);
-      silenceTimer = setTimeout(() => {
-        if (recognition === rec) {
-          try { rec.stop(); } catch (_) {}
-        }
-      }, 1100);
-    };
-
-    rec.onerror = (e) => {
-      if (recognition !== rec) return;
-      clearTimeout(silenceTimer);
-      const code = e && e.error ? e.error : "unknown";
-      recognition = null;
-      setListeningUI(false);
-      if (code === "not-allowed" || code === "service-not-allowed") {
-        $("liveTranscript").textContent = "Нет доступа к микрофону. Разреши микрофон в Safari (Aa → Настройки веб-сайта).";
-      } else if (code === "no-speech") {
-        $("liveTranscript").textContent = "Тишина — нажми на сферу и скажи чуть громче.";
-      } else if (code !== "aborted") {
-        $("liveTranscript").textContent = `Ошибка микрофона (${code}) — нажми на сферу ещё раз.`;
-      }
-    };
-
-    rec.onend = () => {
-      if (recognition !== rec) return;
-      clearTimeout(silenceTimer);
-      recognition = null;
-      setListeningUI(false);
-      commitSpeech();
-      if (state.handsFree && !dispatched) {
-        setTimeout(() => {
-          if (state.handsFree && !state.listening) startListening();
-        }, 700);
-      }
-    };
-
-    try {
-      rec.start();
+      maxRecTimer = setTimeout(() => {
+        if (state.listening) stopListening();
+      }, 11000);
     } catch (err) {
-      recognition = null;
+      stopVadTimers();
       setListeningUI(false);
-      $("liveTranscript").textContent = "Нажми на сферу ещё раз, чтобы включить микрофон.";
+      const name = err && err.name ? err.name : "";
+      if (name === "NotAllowedError" || name === "PermissionDeniedError") {
+        $("liveTranscript").textContent = "Разреши микрофон в Safari: нажми Aa слева от адреса → Настройки веб-сайта → Микрофон: Разрешить.";
+      } else {
+        $("liveTranscript").textContent = `Не удалось включить микрофон (${name || "ошибка"}). Нажми ещё раз.`;
+      }
     }
   }
 
   function stopListening() {
-    clearTimeout(silenceTimer);
-    const pending = activeHeardText.trim();
-    if (recognition) {
-      const cur = recognition;
-      recognition = null;
-      try { cur.onstart = cur.onresult = cur.onerror = cur.onend = null; cur.stop(); } catch (_) {}
-    }
-    setListeningUI(false);
-    if (pending) {
-      activeHeardText = "";
-      sendCommand(pending);
+    stopVadTimers();
+    recordingStoppedManually = true;
+    if (mediaRecorder && mediaRecorder.state === "recording") {
+      try { mediaRecorder.stop(); } catch (_) { setListeningUI(false); }
+    } else {
+      setListeningUI(false);
     }
   }
 

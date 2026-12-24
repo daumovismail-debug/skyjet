@@ -280,6 +280,16 @@ class TestLiveHTTPServer(unittest.TestCase):
         self.assertEqual(entry["count"], 3)
         self.assertTrue(entry["promoted"])
 
+    def test_voice_endpoint_handles_missing_key_cleanly(self) -> None:
+        old = os.environ.pop("GEMINI_API_KEY", None)
+        try:
+            st, d = self._post_json("/api/voice", {"audio": "AAAA", "mimeType": "audio/mp4"})
+            self.assertEqual(st, 200)
+            self.assertEqual(d["intent"], "stt_error")
+        finally:
+            if old is not None:
+                os.environ["GEMINI_API_KEY"] = old
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any, Dict, List
 from urllib.parse import urlparse
 
-from gemini_client import DEFAULT_MODEL, ask_gemini
+from gemini_client import DEFAULT_MODEL, ask_gemini, transcribe_audio_gemini
 from router import check_voice_guard, route_local_command
 
 
@@ -139,7 +139,7 @@ class SkyJetHandler(BaseHTTPRequestHandler):
 
     def _read_json(self) -> Dict[str, Any]:
         length = int(self.headers.get("Content-Length", "0") or 0)
-        if length <= 0 or length > 1_000_000:
+        if length <= 0 or length > 6_000_000:
             return {}
         raw = self.rfile.read(length)
         return json.loads(raw.decode("utf-8"))
@@ -239,63 +239,61 @@ class SkyJetHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid JSON"})
             return
 
+        if path == "/api/voice":
+            audio_b64 = str(body.get("audio") or "").strip()
+            mime_type = str(body.get("mimeType") or "audio/mp4")
+            if not audio_b64:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Empty audio payload"})
+                return
+
+            api_key = str(body.get("apiKey") or "").strip() or None
+            stt = transcribe_audio_gemini(audio_b64=audio_b64, mime_type=mime_type, api_key=api_key)
+            if not stt.get("ok"):
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "engine": "voice_error",
+                        "intent": "stt_error",
+                        "transcript": "",
+                        "reply": "Не удалось распознать голос через сервер. Проверь интернет или API-ключ.",
+                        "error": stt.get("error", ""),
+                        "actions": [],
+                        "needs_confirmation": False,
+                        "latency_ms": stt.get("latency_ms", 0),
+                    },
+                )
+                return
+
+            text = stt.get("transcript", "").strip()
+            if not text:
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "engine": "voice",
+                        "intent": "no_speech",
+                        "transcript": "",
+                        "reply": "",
+                        "actions": [],
+                        "needs_confirmation": False,
+                        "latency_ms": stt.get("latency_ms", 0),
+                    },
+                )
+                return
+
+            # Route the accurately transcribed speech through the exact same Guard -> Local -> Gemini pipeline!
+            result = self._execute_command_pipeline(text=text, body=body)
+            result["transcript"] = text
+            result["stt_latency_ms"] = stt.get("latency_ms", 0)
+            self._send_json(HTTPStatus.OK, result)
+            return
+
         if path == "/api/command":
             text = str(body.get("text") or "").strip()
             if not text:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Empty command text"})
                 return
-
-            platform = str(body.get("platform") or "ios")
-            api_key = str(body.get("apiKey") or "").strip() or None
-            history = body.get("history") if isinstance(body.get("history"), list) else []
-            client_macros = body.get("macros") if isinstance(body.get("macros"), list) else []
-            contacts = body.get("contacts") if isinstance(body.get("contacts"), list) else []
-            all_macros = client_macros + load_macros(self.macros_path)
-
-            # Layer 0: Voice Guard ("Старт SkyJet" -> codeword verification)
-            if bool(body.get("guardEnabled")):
-                guard_state = str(body.get("guardState") or "locked")
-                codeword = str(body.get("codeword") or "комета")
-                guard_result = check_voice_guard(
-                    text,
-                    guard_state=guard_state,
-                    codeword=codeword,
-                    platform=platform,
-                )
-                if guard_result is not None:
-                    self._send_json(HTTPStatus.OK, guard_result)
-                    return
-
-            # Layer 1: Ultra-fast local router (< 5ms)
-            local_result = route_local_command(
-                text,
-                platform=platform,
-                macros=all_macros,
-                contacts=contacts,
-            )
-            if local_result is not None:
-                habit_info = record_habit(
-                    text,
-                    local_result.get("actions", []),
-                    habits_path=self.habits_path,
-                    macros_path=self.macros_path,
-                )
-                local_result["habit_count"] = habit_info["count"]
-                local_result["auto_promoted"] = habit_info["auto_promoted"]
-                self._send_json(HTTPStatus.OK, local_result)
-                return
-
-            # Layer 2: Gemini Flash for complex / conversational tasks
-            ai_result = ask_gemini(text=text, api_key=api_key, history=history, platform=platform)
-            habit_info = record_habit(
-                text,
-                ai_result.get("actions", []),
-                habits_path=self.habits_path,
-                macros_path=self.macros_path,
-            )
-            ai_result["habit_count"] = habit_info["count"]
-            ai_result["auto_promoted"] = habit_info["auto_promoted"]
-            self._send_json(HTTPStatus.OK, ai_result)
+            result = self._execute_command_pipeline(text=text, body=body)
+            self._send_json(HTTPStatus.OK, result)
             return
 
         if path == "/api/habits/promote":
@@ -347,6 +345,57 @@ class SkyJetHandler(BaseHTTPRequestHandler):
             return
 
         self._send_json(HTTPStatus.NOT_FOUND, {"error": "Unknown endpoint"})
+
+    def _execute_command_pipeline(self, text: str, body: Dict[str, Any]) -> Dict[str, Any]:
+        platform = str(body.get("platform") or "ios")
+        api_key = str(body.get("apiKey") or "").strip() or None
+        history = body.get("history") if isinstance(body.get("history"), list) else []
+        client_macros = body.get("macros") if isinstance(body.get("macros"), list) else []
+        contacts = body.get("contacts") if isinstance(body.get("contacts"), list) else []
+        all_macros = client_macros + load_macros(self.macros_path)
+
+        # Layer 0: Voice Guard ("Старт SkyJet" -> codeword verification)
+        if bool(body.get("guardEnabled")):
+            guard_state = str(body.get("guardState") or "locked")
+            codeword = str(body.get("codeword") or "комета")
+            guard_result = check_voice_guard(
+                text,
+                guard_state=guard_state,
+                codeword=codeword,
+                platform=platform,
+            )
+            if guard_result is not None:
+                return guard_result
+
+        # Layer 1: Ultra-fast local router (< 5ms)
+        local_result = route_local_command(
+            text,
+            platform=platform,
+            macros=all_macros,
+            contacts=contacts,
+        )
+        if local_result is not None:
+            habit_info = record_habit(
+                text,
+                local_result.get("actions", []),
+                habits_path=self.habits_path,
+                macros_path=self.macros_path,
+            )
+            local_result["habit_count"] = habit_info["count"]
+            local_result["auto_promoted"] = habit_info["auto_promoted"]
+            return local_result
+
+        # Layer 2: Gemini Flash for complex / conversational tasks
+        ai_result = ask_gemini(text=text, api_key=api_key, history=history, platform=platform)
+        habit_info = record_habit(
+            text,
+            ai_result.get("actions", []),
+            habits_path=self.habits_path,
+            macros_path=self.macros_path,
+        )
+        ai_result["habit_count"] = habit_info["count"]
+        ai_result["auto_promoted"] = habit_info["auto_promoted"]
+        return ai_result
 
     def do_DELETE(self) -> None:
         parsed = urlparse(self.path)

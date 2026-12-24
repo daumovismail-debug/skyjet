@@ -202,6 +202,28 @@ html, body {
   justify-content: center;
 }
 
+.mic-meter {
+  width: 160px;
+  height: 6px;
+  border-radius: 999px;
+  background: rgba(148, 163, 184, 0.18);
+  overflow: hidden;
+  opacity: 0.35;
+  transition: opacity 0.2s ease;
+}
+
+.mic-meter.active {
+  opacity: 1;
+}
+
+.mic-meter-fill {
+  height: 100%;
+  width: 0%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, var(--cyan), var(--violet));
+  transition: width 0.06s linear;
+}
+
 .toggle-pill {
   border: 1px solid var(--border);
   background: var(--surface);

@@ -10,7 +10,7 @@ import urllib.request
 from typing import Any, Dict, List, Optional
 
 
-DEFAULT_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
+DEFAULT_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
 
 SYSTEM_PROMPT = """Ты — SkyJet, сверхбыстрый голосовой ассистент для управления iPhone (и в будущем Mac).
 Отвечай кратко, по делу, на русском языке (1-2 коротких предложения), чтобы ответ быстро проговаривался голосом.
@@ -48,6 +48,100 @@ def parse_gemini_json(raw_text: str) -> Dict[str, Any]:
         "actions": data.get("actions") if isinstance(data.get("actions"), list) else [],
         "needs_confirmation": bool(data.get("needs_confirmation", False)),
     }
+
+
+TRANSCRIBE_PROMPT = (
+    "Ты — точный распознаватель русской и английской речи для голосового ассистента SkyJet. "
+    "Расшифруй ТОЛЬКО то, что произнёс человек в аудио. "
+    "Если в аудио тишина, шум или нет речи — верни пустую строку. "
+    "Учитывай частые слова пользователя: Старт SkyJet, Комета, WhatsApp, Telegram, YouTube, браузер. "
+    "Верни строго JSON: {\"transcript\": \"...\"}"
+)
+
+
+def transcribe_audio_gemini(
+    audio_b64: str,
+    mime_type: str = "audio/mp4",
+    api_key: Optional[str] = None,
+    model: str = DEFAULT_MODEL,
+    timeout: int = 15,
+) -> Dict[str, Any]:
+    """Transcribe raw microphone audio (audio/mp4, audio/webm, audio/wav) using Gemini Flash Lite."""
+    start = time.perf_counter()
+    key = (api_key or os.environ.get("GEMINI_API_KEY") or "").strip()
+    if not key:
+        return {
+            "ok": False,
+            "transcript": "",
+            "error": "GEMINI_API_KEY is not configured",
+            "latency_ms": round((time.perf_counter() - start) * 1000, 2),
+        }
+
+    # Normalize mime type (strip codecs like 'audio/webm;codecs=opus' -> 'audio/webm')
+    clean_mime = (mime_type or "audio/mp4").split(";", 1)[0].strip().lower()
+    if clean_mime not in ("audio/mp4", "audio/m4a", "audio/webm", "audio/ogg", "audio/wav", "audio/mpeg", "audio/aac"):
+        clean_mime = "audio/mp4"
+
+    payload = {
+        "systemInstruction": {"parts": [{"text": TRANSCRIBE_PROMPT}]},
+        "contents": [
+            {
+                "role": "user",
+                "parts": [
+                    {"inlineData": {"mimeType": clean_mime, "data": audio_b64}},
+                    {"text": "Расшифруй речь из аудио."},
+                ],
+            }
+        ],
+        "generationConfig": {
+            "temperature": 0.0,
+            "maxOutputTokens": 120,
+            "responseMimeType": "application/json",
+        },
+    }
+
+    url = (
+        f"https://generativelanguage.googleapis.com/v1beta/models/"
+        f"{model}:generateContent?key={key}"
+    )
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+        candidates = body.get("candidates") or []
+        parts = candidates[0]["content"]["parts"] if candidates else []
+        raw = "".join(p.get("text", "") for p in parts).strip()
+        if raw.startswith("```"):
+            raw = raw.strip("`")
+            if raw.lower().startswith("json"):
+                raw = raw[4:].strip()
+        parsed = json.loads(raw) if raw else {}
+        transcript = str(parsed.get("transcript") or "").strip()
+        return {
+            "ok": True,
+            "transcript": transcript,
+            "latency_ms": round((time.perf_counter() - start) * 1000, 2),
+        }
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="ignore")[:200]
+        return {
+            "ok": False,
+            "transcript": "",
+            "error": f"HTTP {exc.code}: {detail}",
+            "latency_ms": round((time.perf_counter() - start) * 1000, 2),
+        }
+    except Exception as exc:
+        return {
+            "ok": False,
+            "transcript": "",
+            "error": str(exc),
+            "latency_ms": round((time.perf_counter() - start) * 1000, 2),
+        }
 
 
 def ask_gemini(
