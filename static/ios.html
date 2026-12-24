@@ -1,0 +1,105 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="theme-color" content="#050816" />
+  <title>SkyJet — Системный режим iPhone (поверх всех приложений)</title>
+  <style>
+    :root { --bg:#050816; --card:#101936; --border:rgba(148,163,184,.2); --cyan:#38bdf8; --indigo:#6366f1; --text:#f8fafc; --muted:#94a3b8; }
+    * { box-sizing:border-box; }
+    body { margin:0; padding:18px 16px 40px; background:radial-gradient(circle at 50% 0%,#15214d,var(--bg) 60%); color:var(--text); font-family:-apple-system,BlinkMacSystemFont,"SF Pro Display",sans-serif; line-height:1.48; }
+    .wrap { max-width:540px; margin:0 auto; display:flex; flex-direction:column; gap:14px; }
+    h1 { margin:0; font-size:22px; }
+    h2 { margin:0 0 8px; font-size:16px; color:var(--cyan); }
+    .card { background:var(--card); border:1px solid var(--border); border-radius:18px; padding:16px; }
+    .url-box { display:flex; gap:8px; align-items:center; background:#091026; border:1px solid var(--border); border-radius:12px; padding:10px 12px; }
+    .url-box code { flex:1; font-size:12px; color:var(--cyan); word-break:break-all; }
+    button { border:none; border-radius:11px; padding:9px 14px; font-size:13px; font-weight:600; color:#fff; background:linear-gradient(135deg,var(--indigo),var(--cyan)); cursor:pointer; }
+    ol { margin:0; padding-left:20px; display:flex; flex-direction:column; gap:10px; font-size:14px; }
+    code { background:rgba(56,189,248,.16); color:var(--cyan); padding:2px 6px; border-radius:6px; font-size:12px; }
+    .back { color:var(--cyan); text-decoration:none; font-size:14px; font-weight:600; }
+    .test-row { display:flex; gap:8px; margin-top:8px; }
+    input { flex:1; border-radius:11px; border:1px solid var(--border); background:#091026; color:var(--text); padding:10px 12px; font-size:14px; }
+    pre { margin:10px 0 0; background:#091026; padding:10px; border-radius:10px; font-size:12px; overflow-x:auto; color:#a5f3fc; }
+    .pill { display:inline-block; background:rgba(52,211,153,.16); color:#34d399; font-size:12px; font-weight:600; padding:4px 10px; border-radius:999px; margin-bottom:6px; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <a class="back" href="/">← Вернуться в SkyJet</a>
+    <div>
+      <span class="pill">Системный режим iPhone · Поверх всех приложений</span>
+      <h1>Голосовое управление iPhone в реальном времени (без Safari)</h1>
+    </div>
+
+    <div class="card">
+      <h2>Зачем это нужно</h2>
+      <p style="margin:0;font-size:14px;color:#cbd5e1">
+        Через одну родную команду iOS <strong>«СкайДжет»</strong> ассистент работает <strong>прямо поверх WhatsApp, Instagram, YouTube и рабочего стола</strong>:
+        сам отправляет сообщения в WhatsApp/SMS без нажатия кнопки «Отправить», меняет громкость/яркость/фонарик/Wi-Fi, ставит таймеры и заметки, гуглит и отвечает голосом, и сразу слушает следующую команду по кругу, пока не скажешь «Стоп».
+      </p>
+    </div>
+
+    <div class="card">
+      <h2>Адрес облачного мозга SkyJet</h2>
+      <div class="url-box">
+        <code id="apiUrl">https://skyjet-voice.onrender.com/api/shortcut</code>
+        <button id="copyBtn">Копировать</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>Настройка за 2 минуты (1 раз в приложении «Команды» на iPhone)</h2>
+      <ol>
+        <li>Открой родное приложение <strong>«Команды» (Shortcuts)</strong> → нажми <strong>+</strong> → назови команду <code>СкайДжет</code>.</li>
+        <li>Добавь цикл <strong>«Повторить»</strong> (например, <code>20</code> раз) и положи внутрь шаги 3–6:</li>
+        <li><strong>«Диктовать текст»</strong> (язык: Русский, остановка: после паузы) — системный микрофон Apple поверх любого экрана.</li>
+        <li><strong>«Получить содержимое URL»</strong> → вставь адрес выше, Метод: <code>POST</code>, Тело: <code>JSON</code>, поле <code>text</code> = <em>Диктованный текст</em>.</li>
+        <li>Добавь <strong>«Произнести текст»</strong> → значение ключа <code>reply</code> из ответа URL (отвечает голосом прямо поверх открытого приложения).</li>
+        <li>Добавь проверки <strong>«Если»</strong> по ключу <code>action</code>:
+          <br/>• <code>send_whatsapp</code> → <strong>«Отправить сообщение через WhatsApp»</strong> (кому: <code>target</code>, текст: <code>message</code>, выключи «Показывать при запуске» — <strong>отправит само!</strong>)
+          <br/>• <code>send_sms</code> → <strong>«Отправить сообщение»</strong> (<code>phone</code>/<code>target</code>, <code>message</code>, без подтверждения)
+          <br/>• <code>set_volume</code> → <strong>«Установить громкость»</strong> (<code>value</code>)
+          <br/>• <code>set_brightness</code> → <strong>«Установить яркость»</strong> (<code>value</code>)
+          <br/>• <code>flashlight</code> → <strong>«Настроить фонарик»</strong>
+          <br/>• <code>open_app</code> → <strong>«Открыть URL»</strong> (<code>url</code>)
+          <br/>• <code>stop</code> → <strong>«Остановить эту команду»</strong>.
+        </li>
+        <li><strong>Запуск без рук из любого места:</strong> скажи <strong>«Привет Siri, СкайДжет»</strong> или привяжи команду к <strong>Кнопке действия / двойному стуку по спинке iPhone</strong> (Настройки → Универсальный доступ → Касание → Касание задней панели).</li>
+      </ol>
+    </div>
+
+    <div class="card">
+      <h2>Проверка команд прямо сейчас</h2>
+      <div class="test-row">
+        <input id="testInput" value="Открой WhatsApp напиши маме Привет" />
+        <button id="testBtn">Проверить</button>
+      </div>
+      <pre id="testOut">Нажми «Проверить», чтобы увидеть точный ответ для iPhone Shortcuts.</pre>
+    </div>
+  </div>
+
+  <script>
+    const url = location.origin + "/api/shortcut";
+    document.getElementById("apiUrl").textContent = url;
+    document.getElementById("copyBtn").addEventListener("click", () => {
+      navigator.clipboard.writeText(url);
+      document.getElementById("copyBtn").textContent = "Скопировано!";
+      setTimeout(() => (document.getElementById("copyBtn").textContent = "Копировать"), 1500);
+    });
+    document.getElementById("testBtn").addEventListener("click", async () => {
+      const text = document.getElementById("testInput").value.trim();
+      const out = document.getElementById("testOut");
+      out.textContent = "Отправляю...";
+      const res = await fetch("/api/shortcut", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text })
+      });
+      const data = await res.json();
+      out.textContent = JSON.stringify(data, null, 2);
+    });
+  </script>
+</body>
+</html>

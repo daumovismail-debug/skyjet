@@ -311,6 +311,36 @@ class TestLiveHTTPServer(unittest.TestCase):
             if old is not None:
                 os.environ["GEMINI_API_KEY"] = old
 
+    def test_ios_shortcut_endpoint_and_guide_page(self) -> None:
+        st_page, html, _ = self._get("/ios")
+        self.assertEqual(st_page, 200)
+        self.assertIn("СкайДжет".encode("utf-8"), html)
+
+        st1, d1 = self._post_json(
+            "/api/shortcut",
+            {"text": "Открой WhatsApp напиши маме Привет", "contacts": [{"name": "Мама", "phone": "+79991112233"}]},
+        )
+        self.assertEqual(st1, 200)
+        self.assertEqual(d1["action"], "send_whatsapp")
+        self.assertEqual(d1["target"], "Мама")
+        self.assertEqual(d1["message"], "Привет")
+        self.assertTrue(d1["continue_loop"])
+
+        st2, d2 = self._post_json("/api/shortcut", {"text": "Сделай громкость на 40"})
+        self.assertEqual(st2, 200)
+        self.assertEqual(d2["action"], "set_volume")
+        self.assertEqual(d2["value"], 40)
+
+        st3, d3 = self._post_json("/api/shortcut", {"text": "Включи фонарик"})
+        self.assertEqual(st3, 200)
+        self.assertEqual(d3["action"], "flashlight")
+        self.assertEqual(d3["value"], 1)
+
+        st4, d4 = self._post_json("/api/shortcut", {"text": "Стоп"})
+        self.assertEqual(st4, 200)
+        self.assertEqual(d4["action"], "stop")
+        self.assertFalse(d4["continue_loop"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -199,6 +199,8 @@ def ask_gemini(
     api_key: Optional[str] = None,
     history: Optional[List[Dict[str, str]]] = None,
     contacts: Optional[List[Dict[str, Any]]] = None,
+    image_b64: Optional[str] = None,
+    image_mime: str = "image/jpeg",
     platform: str = "ios",
     model: str = DEFAULT_MODEL,
     timeout: int = 12,
@@ -246,7 +248,12 @@ def ask_gemini(
         if web_items:
             web_hint = " [Свежие данные из интернета: " + " | ".join(web_items) + "]"
 
-    contents.append({"role": "user", "parts": [{"text": f"[Устройство: {platform}]{contact_hint}{web_hint} {text}"}]})
+    user_parts: List[Dict[str, Any]] = []
+    if image_b64:
+        clean_img_mime = (image_mime or "image/jpeg").split(";", 1)[0].strip().lower()
+        user_parts.append({"inlineData": {"mimeType": clean_img_mime, "data": image_b64}})
+    user_parts.append({"text": f"[Устройство: {platform}]{contact_hint}{web_hint} {text}"})
+    contents.append({"role": "user", "parts": user_parts})
 
     payload = {
         "systemInstruction": {"parts": [{"text": SYSTEM_PROMPT}]},

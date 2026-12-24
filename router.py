@@ -657,3 +657,164 @@ def route_local_command(
         result["latency_ms"] = round((time.perf_counter() - start) * 1000, 2)
         result["platform"] = platform
     return result
+
+
+def route_ios_shortcut_action(
+    raw_text: str,
+    contacts: Optional[List[Dict[str, Any]]] = None,
+) -> Optional[Dict[str, Any]]:
+    """Return a flat JSON action dict tailored for native iOS Apple Shortcuts system control."""
+    start = time.perf_counter()
+    text = (raw_text or "").strip()
+    if not text:
+        return None
+    norm = _normalize(text)
+
+    def _flat(
+        action: str,
+        reply: str,
+        *,
+        target: str = "",
+        phone: str = "",
+        message: str = "",
+        app: str = "",
+        url: str = "",
+        value: int = 0,
+        continue_loop: bool = True,
+    ) -> Dict[str, Any]:
+        return {
+            "engine": "local",
+            "action": action,
+            "reply": reply,
+            "target": target,
+            "phone": phone,
+            "message": message,
+            "app": app,
+            "url": url,
+            "value": value,
+            "continue_loop": continue_loop,
+            "latency_ms": round((time.perf_counter() - start) * 1000, 2),
+        }
+
+    # 1. Stop continuous voice loop
+    if norm in ("стоп", "хватит", "отбой", "выход", "закончили", "пока", "stop"):
+        return _flat("stop", "Выключаюсь.", continue_loop=False)
+
+    # 2. Volume control ("громкость 50", "сделай тише", "сделай громче", "выключи звук")
+    vol_num = re.search(r"(?:громкост\w*|звук)\s*(?:на)?\s*(\d{1,3})", norm)
+    if vol_num:
+        lvl = max(0, min(100, int(vol_num.group(1))))
+        return _flat("set_volume", f"Ставлю громкость на {lvl} процентов.", value=lvl)
+    if re.search(r"\b(?:тише|потише)\b", norm):
+        return _flat("set_volume", "Делаю тише.", value=25)
+    if re.search(r"\b(?:громче|погромче|на максимум)\b", norm):
+        return _flat("set_volume", "Делаю громче.", value=85)
+    if re.search(r"(?:выключи|убери)\s+звук|без\s+звука", norm):
+        return _flat("set_volume", "Выключаю звук.", value=0)
+
+    # 3. Brightness control ("яркость 80", "ярче", "темнее")
+    br_num = re.search(r"яркост\w*\s*(?:на)?\s*(\d{1,3})", norm)
+    if br_num:
+        lvl = max(0, min(100, int(br_num.group(1))))
+        return _flat("set_brightness", f"Ставлю яркость на {lvl} процентов.", value=lvl)
+    if re.search(r"\b(?:ярче|поярче)\b", norm):
+        return _flat("set_brightness", "Делаю экран ярче.", value=85)
+    if re.search(r"\b(?:темнее|потемнее|убавь яркость)\b", norm):
+        return _flat("set_brightness", "Уменьшаю яркость.", value=25)
+
+    # 4. Flashlight / Wi-Fi / Bluetooth native toggles
+    if re.search(r"фонарик|flashlight", norm):
+        on = 0 if re.search(r"выключи|убери|off", norm) else 1
+        return _flat("flashlight", "Включаю фонарик." if on else "Выключаю фонарик.", value=on)
+    if re.search(r"вай\s*фай|wi-?fi", norm):
+        on = 0 if re.search(r"выключи|отключи|off", norm) else 1
+        return _flat("wifi", "Включаю Wi-Fi." if on else "Выключаю Wi-Fi.", value=on)
+    if re.search(r"блютуз|блютус|bluetooth", norm):
+        on = 0 if re.search(r"выключи|отключи|off", norm) else 1
+        return _flat("bluetooth", "Включаю Bluetooth." if on else "Выключаю Bluetooth.", value=on)
+
+    # 5. Native Timer / Reminder / Note
+    t_match = re.search(r"(?:таймер|засеки)\s*(?:на)?\s*(\d+)\s*(минут\w*|мин|секунд\w*|сек)?", norm)
+    if t_match:
+        val = int(t_match.group(1))
+        unit = t_match.group(2) or "мин"
+        mins = max(1, val // 60) if unit.startswith("сек") else val
+        return _flat("timer", f"Ставлю системный таймер на {mins} мин.", value=mins)
+
+    rem_match = re.search(r"^(?:напомни|создай напоминание|напоминание)\s+(.+)", text, flags=re.IGNORECASE)
+    if rem_match:
+        msg = rem_match.group(1).strip()
+        return _flat("reminder", f"Добавил напоминание: {msg}.", message=msg)
+
+    note_match = re.search(r"^(?:запиши|создай заметку|заметка)\s+(.+)", text, flags=re.IGNORECASE)
+    if note_match:
+        msg = note_match.group(1).strip()
+        return _flat("note", f"Записал в заметки: {msg}.", message=msg)
+
+    # 6. Native WhatsApp / SMS auto-send (no button tap needed inside Apple Shortcuts!)
+    msg_match = re.search(
+        r"^(?:(?:открой|зайди\s+в|перейди\s+в|запусти)\s+(?:(?P<pre_app>ватсап\w*|whatsapp|смс|sms|сообщения|телеграм\w*|тг|telegram)\s+)?(?:и\s+)?)?"
+        r"(?:напиши|отправь(?:\s+сообщение)?)\s+"
+        r"(?:(?:в\s+|по\s+)?(?P<app1>ватсап\w*|whatsapp|смс|sms|телеграм\w*|тг|telegram)\s+)?"
+        r"(?P<target>[а-яёa-z0-9_@-]{2,24})\s+"
+        r"(?:(?:в\s+|по\s+)?(?P<app2>ватсап\w*|whatsapp|смс|sms|телеграм\w*|тг|telegram)\s+)?"
+        r"(?P<bodytext>.+)",
+        text,
+        flags=re.IGNORECASE,
+    )
+    if msg_match:
+        app_raw = (msg_match.group("app1") or msg_match.group("app2") or msg_match.group("pre_app") or "whatsapp").lower()
+        target_raw = msg_match.group("target").strip(" ,.:;!?")
+        body_text = re.sub(r"\s+и\s+отправь$", "", msg_match.group("bodytext").strip(), flags=re.IGNORECASE)
+        contact = _match_contact(target_raw, contacts or [])
+        recipient = contact["name"] if contact else target_raw
+        phone = str(contact.get("phone") or "") if contact else ""
+
+        if any(k in app_raw for k in ("смс", "sms", "сообщения")):
+            return _flat(
+                "send_sms",
+                f"Отправляю сообщение для {recipient}: {body_text}.",
+                target=recipient,
+                phone=phone,
+                message=body_text,
+            )
+        if any(k in app_raw for k in ("телеграм", "тг", "telegram")):
+            handle = (contact.get("telegram") if contact else "") or (target_raw if target_raw.startswith("@") else "")
+            handle = handle.lstrip("@")
+            encoded = urllib.parse.quote(body_text)
+            url = f"https://t.me/{handle}?text={encoded}" if handle else f"tg://msg?text={encoded}"
+            return _flat(
+                "open_url",
+                f"Открываю Telegram для {recipient} с текстом {body_text}.",
+                target=recipient,
+                message=body_text,
+                app="Telegram",
+                url=url,
+            )
+        return _flat(
+            "send_whatsapp",
+            f"Отправляю в WhatsApp для {recipient}: {body_text}.",
+            target=recipient,
+            phone=phone,
+            message=body_text,
+            app="WhatsApp",
+        )
+
+    # 7. Native Call
+    call_match = re.search(r"^(?:позвони|набери|call)\s+(.+)", text, flags=re.IGNORECASE)
+    if call_match:
+        who = call_match.group(1).strip(" ,.:;!?")
+        contact = _match_contact(who, contacts or [])
+        recipient = contact["name"] if contact else who
+        phone = str(contact.get("phone") or "") if contact else (re.sub(r"[^\d+]", "", who) if re.search(r"\d{5,}", who) else "")
+        return _flat("call", f"Звоню: {recipient}.", target=recipient, phone=phone)
+
+    # 8. Native Open App (short direct command only)
+    open_match = re.match(r"^(?:открой|зайди\s+в|перейди\s+в|запусти|включи)\s+(.+)$", norm)
+    if open_match:
+        tail = open_match.group(1).strip()
+        for app_id, info in APP_SCHEMES_IOS.items():
+            if re.fullmatch(rf"(?:приложение\s+)?(?:{info['aliases']})", tail):
+                return _flat("open_app", f"Открываю {info['name']}.", app=info["name"], url=info["url"])
+
+    return None

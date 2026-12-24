@@ -14,7 +14,7 @@ from typing import Any, Dict, List
 from urllib.parse import urlparse
 
 from gemini_client import DEFAULT_MODEL, ask_gemini, transcribe_audio_gemini
-from router import check_voice_guard, route_local_command
+from router import check_voice_guard, route_ios_shortcut_action, route_local_command
 
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -182,8 +182,11 @@ class SkyJetHandler(BaseHTTPRequestHandler):
             )
             return
 
-        # Serve static PWA files
-        rel = "index.html" if path in ("/", "") else path.lstrip("/")
+        # Serve /ios clean setup page alias
+        if path in ("/ios", "/ios/"):
+            rel = "ios.html"
+        else:
+            rel = "index.html" if path in ("/", "") else path.lstrip("/")
         candidate = (STATIC_DIR / rel).resolve()
         if not str(candidate).startswith(str(STATIC_DIR.resolve())) or not candidate.is_file():
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
@@ -237,6 +240,83 @@ class SkyJetHandler(BaseHTTPRequestHandler):
             body = self._read_json()
         except Exception:
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid JSON"})
+            return
+
+        if path == "/api/shortcut":
+            text = str(body.get("text") or "").strip()
+            screenshot = str(body.get("screenshot") or "").strip() or None
+            screenshot_mime = str(body.get("screenshotMime") or "image/jpeg")
+            if not text and not screenshot:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Empty shortcut request"})
+                return
+
+            contacts = body.get("contacts") if isinstance(body.get("contacts"), list) else []
+            api_key = str(body.get("apiKey") or "").strip() or None
+
+            # Optional codeword guard inside Shortcut
+            if bool(body.get("guardEnabled")):
+                guard_state = str(body.get("guardState") or "locked")
+                codeword = str(body.get("codeword") or "комета")
+                g = check_voice_guard(text, guard_state=guard_state, codeword=codeword, platform="ios_shortcut")
+                if g is not None:
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "engine": "local",
+                            "action": "speak",
+                            "reply": g["reply"],
+                            "guard_state": g["guard_state"],
+                            "target": "",
+                            "phone": "",
+                            "message": "",
+                            "app": "",
+                            "url": "",
+                            "value": 0,
+                            "continue_loop": True,
+                            "latency_ms": g["latency_ms"],
+                        },
+                    )
+                    return
+
+            # Layer 1: Native iOS system action (< 2ms)
+            if not screenshot:
+                sc_res = route_ios_shortcut_action(text, contacts=contacts)
+                if sc_res is not None:
+                    self._send_json(HTTPStatus.OK, sc_res)
+                    return
+
+            # Layer 2: Gemini 3.5 Flash Lite (+ live web reading + optional screenshot Vision!)
+            ai = ask_gemini(
+                text=text or "Опиши коротко, что на экране, и чем помочь.",
+                api_key=api_key,
+                contacts=contacts,
+                image_b64=screenshot,
+                image_mime=screenshot_mime,
+                platform="ios_shortcut",
+            )
+            flat_action = "speak"
+            open_url = ""
+            for act in ai.get("actions") or []:
+                if isinstance(act, dict) and act.get("type") == "open_url" and not act.get("optional"):
+                    flat_action = "open_url"
+                    open_url = str(act.get("url") or "")
+                    break
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "engine": ai.get("engine", "gemini"),
+                    "action": flat_action,
+                    "reply": ai.get("reply", "Готово."),
+                    "target": "",
+                    "phone": "",
+                    "message": "",
+                    "app": "",
+                    "url": open_url,
+                    "value": 0,
+                    "continue_loop": True,
+                    "latency_ms": ai.get("latency_ms", 0),
+                },
+            )
             return
 
         if path == "/api/voice":
