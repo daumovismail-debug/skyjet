@@ -286,14 +286,20 @@
       if (data.intent === "unlock_success" && state.pendingCommand) {
         const queued = state.pendingCommand;
         state.pendingCommand = "";
-        setTimeout(() => sendCommand(queued), 250);
+        setTimeout(() => sendCommand(queued), 200);
         return;
       }
 
-      // Auto-listen immediately after asking for codeword so the user doesn't have to tap
+      // Speak reply; on iOS Safari, mic requires a direct tap after TTS, so update hint clearly
+      const isIOS = /iP(hone|ad|od)/i.test(navigator.userAgent);
       const shouldAutoListenForCodeword = data.guard_state === "awaiting_codeword";
+      if (shouldAutoListenForCodeword) {
+        $("liveTranscript").textContent = isIOS
+          ? "Нажми на оранжевую сферу и скажи кодовое слово."
+          : "Слушаю кодовое слово...";
+      }
       speak(data.reply, () => {
-        if (shouldAutoListenForCodeword && !state.listening) {
+        if (shouldAutoListenForCodeword && !state.listening && !isIOS) {
           startListening();
         }
       });
@@ -331,44 +337,102 @@
     }
   }
 
+  let silenceTimer = null;
+
   function startListening() {
     if (!SpeechRecognition) {
       $("liveTranscript").textContent =
         "Голосовой ввод в этом браузере недоступен — открой в Safari на iPhone или введи команду текстом ниже.";
       return;
     }
+    // Always stop TTS first so iOS Safari immediately frees the audio session for the mic
+    if ("speechSynthesis" in window) {
+      try { window.speechSynthesis.cancel(); } catch (_) {}
+    }
     if (recognition) {
       try { recognition.abort(); } catch (_) {}
     }
+    clearTimeout(silenceTimer);
 
     recognition = new SpeechRecognition();
     recognition.lang = "ru-RU";
     recognition.interimResults = true;
     recognition.continuous = false;
+    recognition.maxAlternatives = 1;
 
     let finalText = "";
-    recognition.onstart = () => setListeningUI(true);
+    let lastInterim = "";
+    let dispatched = false;
+
+    const commitSpeech = () => {
+      if (dispatched) return;
+      const heard = (finalText || lastInterim).trim();
+      if (heard) {
+        dispatched = true;
+        clearTimeout(silenceTimer);
+        sendCommand(heard);
+      }
+    };
+
+    recognition.onstart = () => {
+      setListeningUI(true);
+      $("liveTranscript").textContent =
+        state.guardState === "awaiting_codeword"
+          ? "Слушаю кодовое слово..."
+          : "Слушаю...";
+    };
+
     recognition.onresult = (event) => {
       let interim = "";
       for (let i = event.resultIndex; i < event.results.length; i++) {
         const chunk = event.results[i][0].transcript;
         if (event.results[i].isFinal) {
-          finalText += chunk;
+          finalText += " " + chunk;
         } else {
-          interim += chunk;
+          interim += " " + chunk;
         }
       }
-      $("liveTranscript").textContent = finalText || interim || "Слушаю...";
-    };
-    recognition.onerror = () => {
-      setListeningUI(false);
-    };
-    recognition.onend = () => {
-      setListeningUI(false);
-      if (finalText.trim()) {
-        sendCommand(finalText.trim());
+      lastInterim = interim.trim() || lastInterim;
+      const preview = (finalText + " " + interim).trim();
+      if (preview) {
+        $("liveTranscript").textContent = preview;
       }
-      if (state.handsFree) {
+
+      // Fast-path: if waiting for codeword and interim already matches codeword, unlock immediately!
+      if (state.guardState === "awaiting_codeword" && preview) {
+        const normPrev = preview.toLowerCase();
+        const secret = (state.codeword || "комета").toLowerCase();
+        const stem = secret.length >= 5 ? secret.slice(0, -1) : secret;
+        if (normPrev.includes(secret) || (stem.length >= 4 && normPrev.includes(stem))) {
+          finalText = preview;
+          try { recognition.stop(); } catch (_) {}
+          commitSpeech();
+          return;
+        }
+      }
+
+      // Silence timeout so iOS Safari doesn't hang for 5s waiting for onend
+      clearTimeout(silenceTimer);
+      silenceTimer = setTimeout(() => {
+        try { recognition.stop(); } catch (_) {}
+      }, 1300);
+    };
+
+    recognition.onerror = (e) => {
+      clearTimeout(silenceTimer);
+      setListeningUI(false);
+      if (e && e.error === "not-allowed") {
+        $("liveTranscript").textContent = "Разреши доступ к микрофону в настройках Safari.";
+      } else if (e && e.error === "no-speech") {
+        $("liveTranscript").textContent = "Не расслышал — нажми на сферу и скажи ещё раз.";
+      }
+    };
+
+    recognition.onend = () => {
+      clearTimeout(silenceTimer);
+      setListeningUI(false);
+      commitSpeech();
+      if (state.handsFree && !dispatched) {
         setTimeout(() => {
           if (state.handsFree && !state.listening) startListening();
         }, 700);
@@ -592,14 +656,17 @@
     });
 
     $("macrosBtn").addEventListener("click", () => {
+      $("settingsModal").classList.add("hidden");
       loadHabits();
       loadMacros();
       $("macrosModal").classList.remove("hidden");
     });
 
-    $("shortcutsBtn").addEventListener("click", () => {
-      $("shortcutsModal").classList.remove("hidden");
-    });
+    if ($("shortcutsBtn")) {
+      $("shortcutsBtn").addEventListener("click", () => {
+        $("shortcutsModal").classList.remove("hidden");
+      });
+    }
 
     document.querySelectorAll("[data-close]").forEach((btn) => {
       btn.addEventListener("click", () => $(btn.dataset.close).classList.add("hidden"));

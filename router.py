@@ -98,9 +98,9 @@ def _normalize(text: str) -> str:
 
 
 WAKE_PHRASE_RE = re.compile(
-    r"(?:старт\s+скай\s*джет|скай\s*джет\s+старт|старт\s+sky\s*jet|sky\s*jet\s+старт|"
-    r"скай\s*джет\s+запуск|запуск\s+скай\s*джет|sky\s*jet\s+запуск|запускай\s+систему|"
-    r"старт\s+скайджет|скайджет\s+старт|скажет\s+старт)",
+    r"(?:(?:старт|старс|ставь|стать)\s+(?:скай\w*|скаж\w*|скач\w*|sky\w*)|"
+    r"(?:скай\s*д?ж?е?т|скайджет|sky\s*jet)\s*(?:старт|запуск)?|"
+    r"запуск\s+(?:скай\w*|скаж\w*|sky\w*)|запускай\s+систему)",
     flags=re.IGNORECASE,
 )
 
@@ -108,6 +108,25 @@ LOCK_PHRASE_RE = re.compile(
     r"^(?:заблокируй|закрой доступ|блокировка|заблокируй систему|lock|lock skyjet)$",
     flags=re.IGNORECASE,
 )
+
+
+def _matches_codeword(norm_text: str, secret: str) -> bool:
+    """Match codeword even with Russian case endings or 1-char STT typos (комета/кометой/камета)."""
+    if not secret or not norm_text:
+        return False
+    if norm_text == secret or secret in norm_text:
+        return True
+    stem = secret[:-1] if len(secret) >= 5 else secret
+    words = norm_text.split()
+    for w in words:
+        if len(stem) >= 4 and w.startswith(stem):
+            return True
+        if abs(len(w) - len(secret)) <= 1 and len(secret) >= 4:
+            # Simple 1-edit-distance check for STT slips like камета/комета
+            diffs = sum(1 for a, b in zip(w, secret) if a != b) + abs(len(w) - len(secret))
+            if diffs <= 1:
+                return True
+    return False
 
 
 def check_voice_guard(
@@ -143,13 +162,13 @@ def check_voice_guard(
         return None
 
     if guard_state == "awaiting_codeword":
-        if secret and (norm == secret or secret in norm.split() or secret in norm):
-            return _resp("unlock_success", "Доступ разрешён. SkyJet активен, слушаю вас.", "unlocked")
+        if _matches_codeword(norm, secret):
+            return _resp("unlock_success", "Доступ разрешён. Слушаю вас.", "unlocked")
         wake_m = WAKE_PHRASE_RE.search(text)
         if wake_m:
             tail = text[wake_m.end():].strip(" ,.:;!-")
             return _resp("wake_challenge", "Назовите кодовое слово.", "awaiting_codeword", tail)
-        return _resp("unlock_denied", "Неверное кодовое слово. Доступ закрыт.", "locked")
+        return _resp("unlock_denied", "Неверное кодовое слово. Попробуйте ещё раз.", "awaiting_codeword")
 
     # guard_state == "locked"
     wake_m = WAKE_PHRASE_RE.search(text)
@@ -350,10 +369,10 @@ def route_local_command(
                 "needs_confirmation": False,
             }
 
-    # 6. Google / Web search
+    # 6. Google / Web search (including "открой в браузере ...")
     if result is None:
         search_match = re.search(
-            r"^(?:найди|поищи|загугли|гугл|search|google)\s+(?:в\s+гугле\s+|в\s+интернете\s+)?(.+)",
+            r"^(?:найди|поищи|загугли|гугл|search|google|открой\s+в\s+браузере|зайди\s+в\s+браузер\s+и\s+(?:найди|открой))\s+(?:в\s+гугле\s+|в\s+интернете\s+)?(.+)",
             norm,
         )
         if search_match:
@@ -362,12 +381,12 @@ def route_local_command(
             result = {
                 "engine": "local",
                 "intent": "web_search",
-                "reply": f"Ищу в Google: {query}.",
+                "reply": f"Открываю в браузере: {query}.",
                 "actions": [
                     {
                         "type": "open_url",
                         "url": f"https://www.google.com/search?q={encoded}",
-                        "label": f"Google: {query}",
+                        "label": f"Браузер: {query}",
                     }
                 ],
                 "needs_confirmation": False,

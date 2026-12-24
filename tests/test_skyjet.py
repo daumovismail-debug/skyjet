@@ -84,10 +84,24 @@ class TestLocalRouter(unittest.TestCase):
         self.assertEqual(r2["guard_state"], "awaiting_codeword")
         self.assertIn("кодовое слово", r2["reply"].lower())
 
-        # Wrong codeword denies access and locks back
+        # Wrong codeword denies access and keeps awaiting_codeword for retry
         r3 = check_voice_guard("пароль", guard_state="awaiting_codeword", codeword="комета")
-        self.assertEqual(r3["guard_state"], "locked")
+        self.assertEqual(r3["guard_state"], "awaiting_codeword")
         self.assertEqual(r3["intent"], "unlock_denied")
+
+        # Misheard Russian STT wake phrases & codeword variations work
+        for wake in ("старт скажет", "старс скайджет", "Старт SkyJet", "скайджет"):
+            rw = check_voice_guard(wake, guard_state="locked", codeword="комета")
+            self.assertEqual(rw["guard_state"], "awaiting_codeword", f"Failed wake: {wake}")
+
+        for cw in ("Комета", "кометой", "камета"):
+            rc = check_voice_guard(cw, guard_state="awaiting_codeword", codeword="комета")
+            self.assertEqual(rc["guard_state"], "unlocked", f"Failed codeword: {cw}")
+
+        # Browser open command
+        br = route_local_command("Открой в браузере новости")
+        self.assertIsNotNone(br)
+        self.assertIn("google.com/search", br["actions"][0]["url"])
 
         # Correct codeword unlocks
         r4 = check_voice_guard("Комета", guard_state="awaiting_codeword", codeword="комета")
