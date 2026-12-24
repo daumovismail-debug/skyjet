@@ -216,6 +216,12 @@ def ask_gemini(
         parts = candidates[0]["content"]["parts"] if candidates else []
         raw_reply = "".join(p.get("text", "") for p in parts)
         parsed = parse_gemini_json(raw_reply)
+        # Keep informational Google links as optional buttons so SkyJet speaks the answer without kicking user out
+        for act in parsed.get("actions", []):
+            if isinstance(act, dict) and act.get("type") == "open_url":
+                url_str = str(act.get("url") or "").lower()
+                if "google.com/search" in url_str:
+                    act["optional"] = True
         parsed["engine"] = "gemini"
         parsed["intent"] = "ai_plan"
         parsed["model"] = model
