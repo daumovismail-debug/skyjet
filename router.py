@@ -537,14 +537,14 @@ def route_local_command(
                 "needs_confirmation": True,
             }
 
-    # 10b. Named contact messaging — handles commas/punctuation from Gemini STT like:
-    # "Открой WhatsApp, и напиши маме Привет", "Открой WhatsApp, напиши маме: привет", "Напиши маме, привет"
+    # 10b. Named contact(s) messaging — supports single AND multiple recipients like:
+    # "Напиши маме и папе в WhatsApp что нужно быть в 5 вечера", "Открой WhatsApp, напиши маме Привет"
     if result is None:
         msg_match = re.search(
             r"^(?:(?:открой|зайди\s+в|перейди\s+в|запусти)\s+(?:(?P<pre_app>ватсап\w*|whatsapp|телеграм\w*|тг|telegram)[,\s]+)?(?:и[,\s]+)?)?"
             r"(?:напиши|отправь(?:\s+сообщение)?)[,:\s]+"
             r"(?:(?:в\s+)?(?P<app1>ватсап\w*|whatsapp|телеграм\w*|тг|telegram)[,:\s]+)?"
-            r"(?P<target>[а-яёa-z0-9_@-]{2,24})[,:\s]+"
+            r"(?P<target>[а-яёa-z0-9_@-]{2,24}(?:\s*(?:,|и)\s*[а-яёa-z0-9_@-]{2,24})?)[,:\s]+"
             r"(?:(?:в\s+)?(?P<app2>ватсап\w*|whatsapp|телеграм\w*|тг|telegram)[,:\s]+)?"
             r"(?P<bodytext>.+)",
             text,
@@ -558,13 +558,16 @@ def route_local_command(
                 or "whatsapp"
             ).lower()
             target_raw = msg_match.group("target").strip(" ,.:;!?")
+            targets = [t.strip(" ,.:;!?") for t in re.split(r"\s*(?:,|(?:\s+и\s+))\s*", target_raw) if t.strip(" ,.:;!?")]
             body_text = re.sub(r"\s+и\s+отправь$", "", msg_match.group("bodytext").strip(), flags=re.IGNORECASE)
-            contact = _match_contact(target_raw, contacts or [])
+            body_text = re.sub(r"^(?:чтобы\s+они\s+знали[,\s]+|чтобы\s+|что\s+)", "", body_text, flags=re.IGNORECASE).strip() or msg_match.group("bodytext").strip()
+            primary_target = targets[0] if targets else target_raw
+            contact = _match_contact(primary_target, contacts or [])
             is_tg = any(k in app_raw for k in ("телеграм", "тг", "telegram"))
 
             if is_tg:
                 handle = (contact.get("telegram") if contact else "") or (
-                    target_raw if target_raw.startswith("@") else ""
+                    primary_target if primary_target.startswith("@") else ""
                 )
                 handle = handle.lstrip("@")
                 encoded = urllib.parse.quote(body_text)
@@ -573,17 +576,19 @@ def route_local_command(
                     label = f"Открыть Telegram (@{handle})"
                 else:
                     url = f"tg://msg?text={encoded}"
-                    label = f"Открыть Telegram ({target_raw})"
+                    label = f"Открыть Telegram ({primary_target})"
                 result = {
                     "engine": "local",
                     "intent": "telegram_message",
-                    "reply": f"Открываю Telegram для {contact['name'] if contact else target_raw} с текстом «{body_text}».",
+                    "targets": targets,
+                    "message": body_text,
+                    "reply": f"Открываю Telegram для {contact['name'] if contact else primary_target} с текстом «{body_text}».",
                     "actions": [{"type": "open_url", "url": url, "label": label}],
                     "needs_confirmation": False,
                 }
             else:
-                phone = re.sub(r"[^\d]", "", str(contact.get("phone") or "")) if contact else ""
-                recipient_label = contact["name"] if contact else target_raw
+                phone = _normalize_phone_digits(str(contact.get("phone") or "")) if contact else ""
+                recipient_label = contact["name"] if contact else ", ".join(targets)
                 encoded = urllib.parse.quote(body_text)
                 if shortcut_send:
                     payload_text = f"{phone or recipient_label}|{body_text}"
@@ -596,14 +601,16 @@ def route_local_command(
                     reply = f"Открываю WhatsApp для {contact['name']} с текстом «{body_text}»."
                 else:
                     url = f"whatsapp://send?text={encoded}"
-                    label = f"Открыть WhatsApp ({target_raw})"
+                    label = f"Открыть WhatsApp ({recipient_label})"
                     reply = (
                         f"Открываю WhatsApp с текстом «{body_text}». "
-                        f"Чтобы сразу открывался чат с «{target_raw}», добавь номер в ⚙️ Контакты."
+                        f"Чтобы сразу открывался чат с «{recipient_label}», добавь номер в ⚙️ Контакты."
                     )
                 result = {
                     "engine": "local",
                     "intent": "whatsapp_contact_message",
+                    "targets": targets,
+                    "message": body_text,
                     "reply": reply,
                     "actions": [{"type": "run_shortcut" if shortcut_send else "open_url", "url": url, "label": label}],
                     "needs_confirmation": False,
@@ -823,12 +830,12 @@ def route_ios_shortcut_action(
         msg = note_match.group(1).strip()
         return _flat("note", f"Записал в заметки: {msg}.", message=msg)
 
-    # 6. Native WhatsApp / SMS auto-send (handles commas/punctuation from STT cleanly!)
+    # 6. Native WhatsApp / SMS / Telegram messaging (supports single & multi-recipient like "маме и папе")
     msg_match = re.search(
         r"^(?:(?:открой|зайди\s+в|перейди\s+в|запусти)\s+(?:(?P<pre_app>ватсап\w*|whatsapp|смс|sms|сообщения|телеграм\w*|тг|telegram)[,\s]+)?(?:и[,\s]+)?)?"
         r"(?:напиши|отправь(?:\s+сообщение)?)[,:\s]+"
         r"(?:(?:в\s+|по\s+)?(?P<app1>ватсап\w*|whatsapp|смс|sms|телеграм\w*|тг|telegram)[,:\s]+)?"
-        r"(?P<target>[а-яёa-z0-9_@-]{2,24})[,:\s]+"
+        r"(?P<target>[а-яёa-z0-9_@-]{2,24}(?:\s*(?:,|и)\s*[а-яёa-z0-9_@-]{2,24})?)[,:\s]+"
         r"(?:(?:в\s+|по\s+)?(?P<app2>ватсап\w*|whatsapp|смс|sms|телеграм\w*|тг|telegram)[,:\s]+)?"
         r"(?P<bodytext>.+)",
         text,
@@ -837,9 +844,11 @@ def route_ios_shortcut_action(
     if msg_match:
         app_raw = (msg_match.group("app1") or msg_match.group("app2") or msg_match.group("pre_app") or "whatsapp").lower()
         target_raw = msg_match.group("target").strip(" ,.:;!?")
+        targets = [t.strip(" ,.:;!?") for t in re.split(r"\s*(?:,|(?:\s+и\s+))\s*", target_raw) if t.strip(" ,.:;!?")]
         body_text = re.sub(r"\s+и\s+отправь$", "", msg_match.group("bodytext").strip(), flags=re.IGNORECASE)
-        contact = _match_contact(target_raw, contacts or [])
-        recipient = contact["name"] if contact else target_raw
+        primary_target = targets[0] if targets else target_raw
+        contact = _match_contact(primary_target, contacts or [])
+        recipient = contact["name"] if contact else primary_target
         phone = str(contact.get("phone") or "") if contact else ""
 
         if any(k in app_raw for k in ("смс", "sms", "сообщения")):
@@ -851,7 +860,7 @@ def route_ios_shortcut_action(
                 message=body_text,
             )
         if any(k in app_raw for k in ("телеграм", "тг", "telegram")):
-            handle = (contact.get("telegram") if contact else "") or (target_raw if target_raw.startswith("@") else "")
+            handle = (contact.get("telegram") if contact else "") or (primary_target if primary_target.startswith("@") else "")
             handle = handle.lstrip("@")
             encoded = urllib.parse.quote(body_text)
             clean_phone = re.sub(r"[^\d+]", "", phone) if phone else ""
@@ -891,15 +900,17 @@ def route_ios_shortcut_action(
         digits_wa = _normalize_phone_digits(phone)
         encoded_wa = urllib.parse.quote(body_text)
         wa_url = f"https://wa.me/{digits_wa}?text={encoded_wa}" if digits_wa else f"whatsapp://send?text={encoded_wa}"
-        return _flat(
+        res_wa = _flat(
             "send_whatsapp",
-            f"Отправляю в WhatsApp для {recipient}: {body_text}.",
+            f"Отправляю в WhatsApp для {', '.join(targets)}: {body_text}.",
             target=recipient,
             phone=phone,
             message=body_text,
             app="WhatsApp",
             url=wa_url,
         )
+        res_wa["targets"] = targets
+        return res_wa
 
     # 7. Native Call
     call_match = re.search(r"^(?:позвони|набери|call)\s+(.+)", text, flags=re.IGNORECASE)

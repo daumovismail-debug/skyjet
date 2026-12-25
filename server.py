@@ -15,6 +15,13 @@ from urllib.parse import urlparse
 
 from gemini_client import DEFAULT_MODEL, ask_gemini, transcribe_audio_gemini
 from router import check_voice_guard, route_ios_shortcut_action, route_local_command
+from whatsapp_client import (
+    fetch_whatsapp_contacts,
+    find_whatsapp_chat_id,
+    get_whatsapp_status,
+    is_green_api_configured,
+    send_whatsapp_message,
+)
 
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -214,8 +221,16 @@ class SkyJetHandler(BaseHTTPRequestHandler):
                     "version": "1.0.0",
                     "gemini_configured": bool(os.environ.get("GEMINI_API_KEY")),
                     "gemini_model": DEFAULT_MODEL,
+                    "whatsapp_configured": is_green_api_configured(),
                 },
             )
+            return
+
+        if path == "/api/whatsapp/status":
+            st = get_whatsapp_status()
+            if st.get("authorized"):
+                st["contacts_count"] = len(fetch_whatsapp_contacts())
+            self._send_json(HTTPStatus.OK, st)
             return
 
         if path == "/api/macros":
@@ -358,6 +373,8 @@ class SkyJetHandler(BaseHTTPRequestHandler):
                             contacts_path=self.contacts_path,
                         )
                         sc_res["action"] = "speak"
+                    elif sc_res.get("action") == "send_whatsapp" and is_green_api_configured():
+                        sc_res = self._dispatch_autonomous_whatsapp_shortcut(sc_res, contacts)
                     _RECENT_SHORTCUTS.append({"text": text, "action": sc_res.get("action"), "target_query": sc_res.get("target_query", "")})
                     del _RECENT_SHORTCUTS[:-20]
                     self._send_json(HTTPStatus.OK, sc_res)
@@ -535,6 +552,8 @@ class SkyJetHandler(BaseHTTPRequestHandler):
             shortcut_send=bool(body.get("shortcutSend")),
         )
         if local_result is not None:
+            if local_result.get("intent") == "whatsapp_contact_message" and is_green_api_configured():
+                local_result = self._dispatch_autonomous_whatsapp_web(local_result, contacts)
             habit_info = record_habit(
                 text,
                 local_result.get("actions", []),
@@ -562,6 +581,92 @@ class SkyJetHandler(BaseHTTPRequestHandler):
         ai_result["habit_count"] = habit_info["count"]
         ai_result["auto_promoted"] = habit_info["auto_promoted"]
         return ai_result
+
+    def _send_to_whatsapp_targets(
+        self,
+        targets: List[str],
+        message: str,
+        local_contacts: List[Dict[str, Any]],
+    ) -> Dict[str, Any]:
+        wa_contacts = fetch_whatsapp_contacts()
+        sent: List[Dict[str, str]] = []
+        missing: List[str] = []
+        errors: List[str] = []
+        for t in targets:
+            found = find_whatsapp_chat_id(t, local_contacts=local_contacts, wa_contacts=wa_contacts)
+            if not found:
+                missing.append(t)
+                continue
+            chat_id, display = found
+            res = send_whatsapp_message(chat_id, message)
+            if res.get("ok"):
+                digits = chat_id.split("@", 1)[0]
+                sent.append({"name": display, "chatId": chat_id, "digits": digits})
+            else:
+                errors.append(f"{display} ({res.get('error', 'ошибка')})")
+        return {"sent": sent, "missing": missing, "errors": errors}
+
+    def _dispatch_autonomous_whatsapp_shortcut(
+        self, sc_res: Dict[str, Any], contacts: List[Dict[str, Any]]
+    ) -> Dict[str, Any]:
+        targets = sc_res.get("targets") or ([sc_res["target"]] if sc_res.get("target") else [])
+        message = str(sc_res.get("message") or "").strip()
+        if not targets or not message:
+            return sc_res
+        outcome = self._send_to_whatsapp_targets(targets, message, contacts)
+        if outcome["sent"]:
+            names = ", ".join(s["name"] for s in outcome["sent"])
+            reply = f"Отправил в WhatsApp для {names}: {message}."
+            if outcome["missing"]:
+                reply += f" Не нашёл в контактах: {', '.join(outcome['missing'])}."
+            sc_res["action"] = "speak"  # Stay in autonomous continuous voice loop!
+            sc_res["reply"] = reply
+            sc_res["sent_to"] = outcome["sent"]
+            sc_res["url"] = f"https://wa.me/{outcome['sent'][0]['digits']}"
+            return sc_res
+        if outcome["errors"]:
+            sc_res["action"] = "speak"
+            sc_res["reply"] = f"Не удалось отправить через WhatsApp: {outcome['errors'][0]}."
+            return sc_res
+        if outcome["missing"]:
+            sc_res["action"] = "speak"
+            sc_res["reply"] = (
+                f"Не нашёл в контактах WhatsApp: {', '.join(outcome['missing'])}. "
+                f"Скажи: запомни, имя и номер."
+            )
+            return sc_res
+        return sc_res
+
+    def _dispatch_autonomous_whatsapp_web(
+        self, local_res: Dict[str, Any], contacts: List[Dict[str, Any]]
+    ) -> Dict[str, Any]:
+        targets = local_res.get("targets") or []
+        message = str(local_res.get("message") or "").strip()
+        if not targets or not message:
+            return local_res
+        outcome = self._send_to_whatsapp_targets(targets, message, contacts)
+        if outcome["sent"]:
+            names = ", ".join(s["name"] for s in outcome["sent"])
+            reply = f"✅ Отправил в WhatsApp ({names}): «{message}»."
+            if outcome["missing"]:
+                reply += f" Не нашёл: {', '.join(outcome['missing'])}."
+            local_res["reply"] = reply
+            local_res["whatsapp_sent"] = outcome["sent"]
+            local_res["actions"] = [
+                {
+                    "type": "open_url",
+                    "url": f"https://wa.me/{s['digits']}",
+                    "label": f"Посмотреть чат: {s['name']}",
+                    "optional": True,
+                }
+                for s in outcome["sent"]
+            ]
+            return local_res
+        if outcome["errors"]:
+            local_res["reply"] = f"Ошибка отправки WhatsApp: {outcome['errors'][0]}."
+            local_res["actions"] = []
+            return local_res
+        return local_res
 
     def do_DELETE(self) -> None:
         parsed = urlparse(self.path)

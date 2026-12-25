@@ -1,7 +1,7 @@
 FROM python:3.11-slim
 
 WORKDIR /app
-COPY server.py router.py gemini_client.py ./
+COPY server.py router.py gemini_client.py whatsapp_client.py ./
 COPY static ./static
 
 ENV HOST=0.0.0.0

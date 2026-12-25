@@ -13,6 +13,7 @@ from pathlib import Path
 from gemini_client import ask_gemini, parse_gemini_json
 from router import check_voice_guard, route_local_command
 from server import create_server
+from whatsapp_client import find_whatsapp_chat_id
 
 
 class TestLocalRouter(unittest.TestCase):
@@ -152,7 +153,20 @@ class TestLocalRouter(unittest.TestCase):
         for q in ("Загугли что означает квантовая запутанность", "Открой загугли что означает слово комета"):
             self.assertIsNone(route_local_command(q), f"Should go to Gemini: {q}")
 
-        # Shortcut auto-send WhatsApp mode
+        # Multi-recipient parsing ("маме и папе") + WhatsApp contact matching across Russian/translit/KZ aliases
+        multi = route_local_command("Напиши маме и папе в WhatsApp что нужно быть в 5 вечера")
+        self.assertIsNotNone(multi)
+        self.assertEqual(multi["targets"], ["маме", "папе"])
+        self.assertIn("5 вечера", multi["message"])
+
+        fake_wa = [
+            {"id": "77011112233@c.us", "name": "Mama"},
+            {"id": "77024445566@c.us", "name": "Папа"},
+        ]
+        found_m = find_whatsapp_chat_id("маме", wa_contacts=fake_wa)
+        found_p = find_whatsapp_chat_id("папе", wa_contacts=fake_wa)
+        self.assertEqual(found_m, ("77011112233@c.us", "Mama"))
+        self.assertEqual(found_p, ("77024445566@c.us", "Папа"))
         wa_sc = route_local_command("Открой WhatsApp напиши маме Привет", contacts=contacts, shortcut_send=True)
         self.assertIsNotNone(wa_sc)
         self.assertEqual(wa_sc["actions"][0]["type"], "run_shortcut")
