@@ -1,4 +1,4 @@
-"""Build and Apple-sign static/Комета.shortcut (and SkyJet.shortcut) with full WhatsApp auto-send."""
+"""Build and Apple-sign static/Комета.shortcut (and SkyJet.shortcut) v2.7."""
 
 from __future__ import annotations
 
@@ -47,6 +47,18 @@ def _get_dict_key(dict_uuid: str, dict_name: str, key: str, out_uuid: str, out_n
             "CustomOutputName": out_name,
             "WFDictionaryKey": key,
             "WFInput": _token_attachment(dict_uuid, dict_name),
+        },
+    }
+
+
+def _speak_literal(text: str):
+    return {
+        "WFWorkflowActionIdentifier": "is.workflow.actions.speaktext",
+        "WFWorkflowActionParameters": {
+            "WFSpeakTextLanguage": "ru-RU",
+            "WFSpeakTextRate": 0.52,
+            "WFSpeakTextText": text,
+            "WFSpeakTextWait": True,
         },
     }
 
@@ -108,18 +120,87 @@ def _if_equals(var_uuid: str, var_name: str, expected: str, inner_actions: list)
     ]
 
 
+def _if_has_value_else(var_uuid: str, var_name: str, then_actions: list, else_actions: list):
+    gid = str(uuid.uuid4()).upper()
+    return [
+        {
+            "WFWorkflowActionIdentifier": "is.workflow.actions.conditional",
+            "WFWorkflowActionParameters": {
+                "GroupingIdentifier": gid,
+                "WFCondition": 100,  # has any value
+                "WFControlFlowMode": 0,
+                "WFInput": {
+                    "Type": "Variable",
+                    "Variable": _token_attachment(var_uuid, var_name),
+                },
+            },
+        },
+        *then_actions,
+        {
+            "WFWorkflowActionIdentifier": "is.workflow.actions.conditional",
+            "WFWorkflowActionParameters": {
+                "GroupingIdentifier": gid,
+                "WFControlFlowMode": 1,  # Otherwise
+            },
+        },
+        *else_actions,
+        {
+            "WFWorkflowActionIdentifier": "is.workflow.actions.conditional",
+            "WFWorkflowActionParameters": {
+                "GroupingIdentifier": gid,
+                "WFControlFlowMode": 2,
+            },
+        },
+    ]
+
+
+def _tg_url_token(phone_uuid: str, phone_name: str, enc_uuid: str, enc_name: str):
+    # "tg://msg?to=\ufffc&text=\ufffc" -> indices 12 and 19
+    prefix = "tg://msg?to="
+    mid = "&text="
+    full = f"{prefix}\ufffc{mid}\ufffc"
+    return {
+        "Value": {
+            "attachmentsByRange": {
+                f"{{{len(prefix)}, 1}}": {
+                    "OutputName": phone_name,
+                    "OutputUUID": phone_uuid,
+                    "Type": "ActionOutput",
+                    "Aggrandizements": [
+                        {"CoercionItemClass": "WFStringContentItem", "Type": "WFCoercionVariableAggrandizement"}
+                    ],
+                },
+                f"{{{len(prefix) + 1 + len(mid)}, 1}}": {
+                    "OutputName": enc_name,
+                    "OutputUUID": enc_uuid,
+                    "Type": "ActionOutput",
+                    "Aggrandizements": [
+                        {"CoercionItemClass": "WFStringContentItem", "Type": "WFCoercionVariableAggrandizement"}
+                    ],
+                },
+            },
+            "string": full,
+        },
+        "WFSerializationType": "WFTextTokenString",
+    }
+
+
 def build_shortcut_plist() -> dict:
     loop_gid = str(uuid.uuid4()).upper()
-    dictate_id = str(uuid.uuid4()).upper()
+    ask_id = str(uuid.uuid4()).upper()
     resp_id = str(uuid.uuid4()).upper()
     reply_id = str(uuid.uuid4()).upper()
     action_id = str(uuid.uuid4()).upper()
     url_id = str(uuid.uuid4()).upper()
     val_id = str(uuid.uuid4()).upper()
     msg_id = str(uuid.uuid4()).upper()
+    enc_id = str(uuid.uuid4()).upper()
     query_id = str(uuid.uuid4()).upper()
     sms_contact_id = str(uuid.uuid4()).upper()
     wa_contact_id = str(uuid.uuid4()).upper()
+    tg_contact_id = str(uuid.uuid4()).upper()
+    tg_phone_id = str(uuid.uuid4()).upper()
+    tg_url_id = str(uuid.uuid4()).upper()
     call_contact_id = str(uuid.uuid4()).upper()
 
     actions = [
@@ -132,14 +213,14 @@ def build_shortcut_plist() -> dict:
                 "WFRepeatCount": 20,
             },
         },
-        # 1. Native Apple Dictation (Russian, stops right after a short pause)
+        # 1. Clean prompt "Слушаю" instead of awkward "Какой текст?"
         {
-            "WFWorkflowActionIdentifier": "is.workflow.actions.dictatetext",
+            "WFWorkflowActionIdentifier": "is.workflow.actions.ask",
             "WFWorkflowActionParameters": {
-                "UUID": dictate_id,
+                "UUID": ask_id,
                 "CustomOutputName": "Голос",
-                "WFSpeechLanguage": "ru-RU",
-                "WFDictateTextStopListening": "After Short Pause",
+                "WFInputType": "Text",
+                "WFAskActionPrompt": "Слушаю",
             },
         },
         # 2. Send spoken text to SkyJet Cloud Brain (/api/shortcut)
@@ -160,7 +241,7 @@ def build_shortcut_plist() -> dict:
                                     "Value": {"string": "text"},
                                     "WFSerializationType": "WFTextTokenString",
                                 },
-                                "WFValue": _token_string(dictate_id, "Голос"),
+                                "WFValue": _token_string(ask_id, "Голос"),
                             }
                         ]
                     },
@@ -174,6 +255,7 @@ def build_shortcut_plist() -> dict:
         _get_dict_key(resp_id, "Ответ SkyJet", "url", url_id, "Ссылка"),
         _get_dict_key(resp_id, "Ответ SkyJet", "value_float", val_id, "Уровень"),
         _get_dict_key(resp_id, "Ответ SkyJet", "message", msg_id, "Текст"),
+        _get_dict_key(resp_id, "Ответ SkyJet", "message_encoded", enc_id, "ТекстURL"),
         _get_dict_key(resp_id, "Ответ SkyJet", "target_query", query_id, "Имя контакта"),
         # 4. Speak SkyJet's reply aloud right over any open app
         {
@@ -192,29 +274,83 @@ def build_shortcut_plist() -> dict:
             "stop",
             [{"WFWorkflowActionIdentifier": "is.workflow.actions.exit", "WFWorkflowActionParameters": {}}],
         ),
-        # 6. Native WhatsApp auto-send (Find Contact + SendMessageIntent with ShowWhenRun = False!)
+        # 6. Native WhatsApp auto-send with clear voice feedback if contact isn't found in iPhone Contacts
         *_if_equals(
             action_id,
             "Действие",
             "send_whatsapp",
             [
                 _find_contact_by_name(query_id, "Имя контакта", wa_contact_id, "Контакт WhatsApp"),
-                {
-                    "WFWorkflowActionIdentifier": "net.whatsapp.WhatsApp.SendMessageIntent",
-                    "WFWorkflowActionParameters": {
-                        "IntentAppDefinition": {
-                            "BundleIdentifier": "net.whatsapp.WhatsApp",
-                            "Name": "WhatsApp",
-                            "TeamIdentifier": "57T9237FN3",
+                *_if_has_value_else(
+                    wa_contact_id,
+                    "Контакт WhatsApp",
+                    [
+                        {
+                            "WFWorkflowActionIdentifier": "net.whatsapp.WhatsApp.SendMessageIntent",
+                            "WFWorkflowActionParameters": {
+                                "IntentAppDefinition": {
+                                    "BundleIdentifier": "net.whatsapp.WhatsApp",
+                                    "Name": "WhatsApp",
+                                    "TeamIdentifier": "57T9237FN3",
+                                },
+                                "ShowWhenRun": False,
+                                "content": _token_string(msg_id, "Текст", "WFStringContentItem"),
+                                "recipients": _token_attachment(wa_contact_id, "Контакт WhatsApp"),
+                            },
                         },
-                        "ShowWhenRun": False,
-                        "content": _token_string(msg_id, "Текст", "WFStringContentItem"),
-                        "recipients": _token_attachment(wa_contact_id, "Контакт WhatsApp"),
-                    },
-                },
+                        _speak_literal("Отправил. Что дальше?"),
+                    ],
+                    [
+                        _speak_literal(
+                            "Не нашёл такой контакт в телефонной книге. Скажи: запомни, имя и номер телефона."
+                        ),
+                    ],
+                ),
             ],
         ),
-        # 7. Native iMessage / SMS auto-send (ShowWhenRun = False)
+        # 7. Native Telegram contact lookup -> extract phone number -> open exact chat with pre-filled text
+        *_if_equals(
+            action_id,
+            "Действие",
+            "send_telegram",
+            [
+                _find_contact_by_name(query_id, "Имя контакта", tg_contact_id, "Контакт Telegram"),
+                {
+                    "WFWorkflowActionIdentifier": "is.workflow.actions.detect.phonenumber",
+                    "WFWorkflowActionParameters": {
+                        "UUID": tg_phone_id,
+                        "CustomOutputName": "Телефон Telegram",
+                        "WFInput": _token_attachment(tg_contact_id, "Контакт Telegram"),
+                    },
+                },
+                *_if_has_value_else(
+                    tg_phone_id,
+                    "Телефон Telegram",
+                    [
+                        {
+                            "WFWorkflowActionIdentifier": "is.workflow.actions.url",
+                            "WFWorkflowActionParameters": {
+                                "UUID": tg_url_id,
+                                "CustomOutputName": "Ссылка Telegram",
+                                "WFURLActionURL": _tg_url_token(tg_phone_id, "Телефон Telegram", enc_id, "ТекстURL"),
+                            },
+                        },
+                        {
+                            "WFWorkflowActionIdentifier": "is.workflow.actions.openurl",
+                            "WFWorkflowActionParameters": {
+                                "WFInput": _token_attachment(tg_url_id, "Ссылка Telegram", "WFURLContentItem"),
+                            },
+                        },
+                    ],
+                    [
+                        _speak_literal(
+                            "Не нашёл номер контакта для Telegram. Скажи: запомни папа и его номер или юзернейм."
+                        ),
+                    ],
+                ),
+            ],
+        ),
+        # 8. Native iMessage / SMS auto-send (ShowWhenRun = False)
         *_if_equals(
             action_id,
             "Действие",
@@ -229,9 +365,10 @@ def build_shortcut_plist() -> dict:
                         "WFSendMessageContent": _token_string(msg_id, "Текст", "WFStringContentItem"),
                     },
                 },
+                _speak_literal("Отправил. Что дальше?"),
             ],
         ),
-        # 8. Native Call (finds contact in iPhone Contacts and dials)
+        # 9. Native Call
         *_if_equals(
             action_id,
             "Действие",
@@ -246,7 +383,7 @@ def build_shortcut_plist() -> dict:
                 },
             ],
         ),
-        # 9. Native Set Volume (typed Number)
+        # 10. Native Set Volume
         *_if_equals(
             action_id,
             "Действие",
@@ -260,7 +397,7 @@ def build_shortcut_plist() -> dict:
                 }
             ],
         ),
-        # 10. Native Set Brightness (typed Number)
+        # 11. Native Set Brightness
         *_if_equals(
             action_id,
             "Действие",
@@ -274,7 +411,7 @@ def build_shortcut_plist() -> dict:
                 }
             ],
         ),
-        # 11. Native Flashlight toggle
+        # 12. Native Flashlight toggle
         *_if_equals(
             action_id,
             "Действие",
@@ -286,7 +423,7 @@ def build_shortcut_plist() -> dict:
                 }
             ],
         ),
-        # 12. Native Reminder
+        # 13. Native Reminder
         *_if_equals(
             action_id,
             "Действие",
@@ -300,7 +437,7 @@ def build_shortcut_plist() -> dict:
                 }
             ],
         ),
-        # 13. Open App / URL
+        # 14. Open App / URL
         *_if_equals(
             action_id,
             "Действие",

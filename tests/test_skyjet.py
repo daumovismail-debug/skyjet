@@ -184,11 +184,13 @@ class TestLiveHTTPServer(unittest.TestCase):
         cls.tmp = tempfile.TemporaryDirectory()
         cls.macros_path = Path(cls.tmp.name) / "macros.json"
         cls.habits_path = Path(cls.tmp.name) / "habits.json"
+        cls.contacts_path = Path(cls.tmp.name) / "contacts.json"
         cls.server = create_server(
             host="127.0.0.1",
             port=0,
             macros_path=cls.macros_path,
             habits_path=cls.habits_path,
+            contacts_path=cls.contacts_path,
         )
         cls.port = cls.server.server_address[1]
         cls.base = f"http://127.0.0.1:{cls.port}"
@@ -356,6 +358,23 @@ class TestLiveHTTPServer(unittest.TestCase):
         self.assertEqual(st4, 200)
         self.assertEqual(d4["action"], "stop")
         self.assertFalse(d4["continue_loop"])
+
+        # Telegram lookup without saved contact -> send_telegram (uses iPhone Contacts)
+        st5, d5 = self._post_json("/api/shortcut", {"text": "Напиши папе в Telegram Привет"})
+        self.assertEqual(st5, 200)
+        self.assertEqual(d5["action"], "send_telegram")
+        self.assertEqual(d5["target_query"], "Пап")
+        self.assertEqual(d5["message_encoded"], "%D0%9F%D1%80%D0%B8%D0%B2%D0%B5%D1%82")
+
+        # Voice contact learning -> saves contact on server and reuses automatically!
+        st6, d6 = self._post_json("/api/shortcut", {"text": "Запомни папа +79991112233"})
+        self.assertEqual(st6, 200)
+        self.assertIn("Запомнил контакт Папа", d6["reply"])
+
+        st7, d7 = self._post_json("/api/shortcut", {"text": "Напиши папе в Telegram Привет"})
+        self.assertEqual(st7, 200)
+        self.assertEqual(d7["action"], "open_url")
+        self.assertIn("tg://msg?to=%2B79991112233", d7["url"])
 
 
 if __name__ == "__main__":

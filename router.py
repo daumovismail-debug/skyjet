@@ -724,6 +724,7 @@ def route_ios_shortcut_action(
             "target_query": target_query or (_russian_contact_query(target) if target else ""),
             "phone": phone,
             "message": message,
+            "message_encoded": urllib.parse.quote(message) if message else "",
             "app": app,
             "url": url,
             "value": value,
@@ -731,6 +732,34 @@ def route_ios_shortcut_action(
             "continue_loop": continue_loop,
             "latency_ms": round((time.perf_counter() - start) * 1000, 2),
         }
+
+    # 0. Learn contact by voice ("Запомни мама +79991234567", "Сохрани контакт папа @papa_tg")
+    learn_c = re.search(
+        r"^(?:запомни|сохрани(?:\s+контакт)?)\s+(?:контакт\s+)?(?P<name>[а-яёa-z]{2,20})[,:\s—-]+(?P<val>@?[a-z0-9_+().\-\s]{4,30})$",
+        text,
+        flags=re.IGNORECASE,
+    )
+    if learn_c:
+        cname = learn_c.group("name").strip().capitalize()
+        raw_val = learn_c.group("val").strip()
+        if raw_val.startswith("@") or re.search(r"[a-z]", raw_val, flags=re.IGNORECASE):
+            tg_val = raw_val.lstrip("@").strip()
+            return _flat(
+                "save_contact",
+                f"Запомнил контакт {cname} в Telegram: @{tg_val}.",
+                target=cname,
+                message=tg_val,
+                app="Telegram",
+            )
+        digits = re.sub(r"[^\d+]", "", raw_val)
+        if len(re.sub(r"[^\d]", "", digits)) >= 6:
+            return _flat(
+                "save_contact",
+                f"Запомнил контакт {cname}: {digits}.",
+                target=cname,
+                phone=digits,
+                app="WhatsApp",
+            )
 
     # 1. Stop continuous voice loop
     if norm in ("стоп", "хватит", "отбой", "выход", "закончили", "пока", "stop"):
@@ -818,14 +847,39 @@ def route_ios_shortcut_action(
             handle = (contact.get("telegram") if contact else "") or (target_raw if target_raw.startswith("@") else "")
             handle = handle.lstrip("@")
             encoded = urllib.parse.quote(body_text)
-            url = f"https://t.me/{handle}?text={encoded}" if handle else f"tg://msg?text={encoded}"
+            clean_phone = re.sub(r"[^\d+]", "", phone) if phone else ""
+            if handle:
+                url = f"https://t.me/{handle}?text={encoded}"
+                return _flat(
+                    "open_url",
+                    f"Открываю Telegram для {recipient} с текстом {body_text}.",
+                    target=recipient,
+                    phone=clean_phone,
+                    message=body_text,
+                    app="Telegram",
+                    url=url,
+                )
+            if clean_phone:
+                if not clean_phone.startswith("+"):
+                    clean_phone = "+" + clean_phone
+                url = f"tg://msg?to={urllib.parse.quote(clean_phone)}&text={encoded}"
+                return _flat(
+                    "open_url",
+                    f"Открываю Telegram для {recipient} с текстом {body_text}.",
+                    target=recipient,
+                    phone=clean_phone,
+                    message=body_text,
+                    app="Telegram",
+                    url=url,
+                )
             return _flat(
-                "open_url",
-                f"Открываю Telegram для {recipient} с текстом {body_text}.",
+                "send_telegram",
+                f"Ищу {recipient} в контактах и открываю Telegram с текстом {body_text}.",
                 target=recipient,
+                phone="",
                 message=body_text,
                 app="Telegram",
-                url=url,
+                url=f"tg://msg?text={encoded}",
             )
         encoded_wa = urllib.parse.quote(body_text)
         wa_url = f"https://wa.me/{re.sub(r'[^0-9]', '', phone)}?text={encoded_wa}" if phone else f"whatsapp://send?text={encoded_wa}"

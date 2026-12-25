@@ -22,9 +22,52 @@ STATIC_DIR = BASE_DIR / "static"
 DATA_DIR = BASE_DIR / "data"
 MACROS_FILE = DATA_DIR / "macros.json"
 HABITS_FILE = DATA_DIR / "habits.json"
+CONTACTS_FILE = DATA_DIR / "contacts.json"
 
 _MACROS_LOCK = threading.Lock()
 _HABITS_LOCK = threading.Lock()
+_CONTACTS_LOCK = threading.Lock()
+_RECENT_SHORTCUTS: List[Dict[str, Any]] = []
+
+
+def load_contacts(contacts_path: Path = CONTACTS_FILE) -> List[Dict[str, Any]]:
+    with _CONTACTS_LOCK:
+        if not contacts_path.exists():
+            return []
+        try:
+            data = json.loads(contacts_path.read_text(encoding="utf-8"))
+            return data if isinstance(data, list) else []
+        except Exception:
+            return []
+
+
+def upsert_contact(
+    name: str,
+    phone: str = "",
+    telegram: str = "",
+    contacts_path: Path = CONTACTS_FILE,
+) -> List[Dict[str, Any]]:
+    with _CONTACTS_LOCK:
+        contacts = []
+        if contacts_path.exists():
+            try:
+                data = json.loads(contacts_path.read_text(encoding="utf-8"))
+                if isinstance(data, list):
+                    contacts = data
+            except Exception:
+                contacts = []
+        norm = name.strip().lower()
+        existing = next((c for c in contacts if str(c.get("name", "")).strip().lower() == norm), None)
+        if existing is None:
+            contacts.append({"name": name.strip(), "phone": phone, "telegram": telegram})
+        else:
+            if phone:
+                existing["phone"] = phone
+            if telegram:
+                existing["telegram"] = telegram
+        contacts_path.parent.mkdir(parents=True, exist_ok=True)
+        contacts_path.write_text(json.dumps(contacts, ensure_ascii=False, indent=2), encoding="utf-8")
+        return contacts
 
 # Start clean: no pre-baked macros to memorize; SkyJet learns from user's own speech
 DEFAULT_MACROS: List[Dict[str, Any]] = []
@@ -122,6 +165,7 @@ class SkyJetHandler(BaseHTTPRequestHandler):
     server_version = "SkyJet/1.0"
     macros_path: Path = MACROS_FILE
     habits_path: Path = HABITS_FILE
+    contacts_path: Path = CONTACTS_FILE
 
     def log_message(self, format: str, *args: Any) -> None:
         if os.environ.get("SKYJET_QUIET") != "1":
@@ -186,6 +230,14 @@ class SkyJetHandler(BaseHTTPRequestHandler):
                     "auto_promote_threshold": AUTO_PROMOTE_THRESHOLD,
                 },
             )
+            return
+
+        if path == "/api/contacts":
+            self._send_json(HTTPStatus.OK, {"contacts": load_contacts(self.contacts_path)})
+            return
+
+        if path == "/api/shortcut/recent":
+            self._send_json(HTTPStatus.OK, {"recent": _RECENT_SHORTCUTS[-10:]})
             return
 
         # Serve /ios clean setup page alias
@@ -265,7 +317,8 @@ class SkyJetHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Empty shortcut request"})
                 return
 
-            contacts = body.get("contacts") if isinstance(body.get("contacts"), list) else []
+            client_contacts = body.get("contacts") if isinstance(body.get("contacts"), list) else []
+            contacts = client_contacts + load_contacts(self.contacts_path)
             api_key = str(body.get("apiKey") or "").strip() or None
 
             # Optional codeword guard inside Shortcut
@@ -297,6 +350,16 @@ class SkyJetHandler(BaseHTTPRequestHandler):
             if not screenshot:
                 sc_res = route_ios_shortcut_action(text, contacts=contacts)
                 if sc_res is not None:
+                    if sc_res.get("action") == "save_contact":
+                        upsert_contact(
+                            name=sc_res.get("target", ""),
+                            phone=sc_res.get("phone", ""),
+                            telegram=sc_res.get("message", "") if sc_res.get("app") == "Telegram" else "",
+                            contacts_path=self.contacts_path,
+                        )
+                        sc_res["action"] = "speak"
+                    _RECENT_SHORTCUTS.append({"text": text, "action": sc_res.get("action"), "target_query": sc_res.get("target_query", "")})
+                    del _RECENT_SHORTCUTS[:-20]
                     self._send_json(HTTPStatus.OK, sc_res)
                     return
 
@@ -446,7 +509,8 @@ class SkyJetHandler(BaseHTTPRequestHandler):
         api_key = str(body.get("apiKey") or "").strip() or None
         history = body.get("history") if isinstance(body.get("history"), list) else []
         client_macros = body.get("macros") if isinstance(body.get("macros"), list) else []
-        contacts = body.get("contacts") if isinstance(body.get("contacts"), list) else []
+        client_contacts = body.get("contacts") if isinstance(body.get("contacts"), list) else []
+        contacts = client_contacts + load_contacts(self.contacts_path)
         all_macros = client_macros + load_macros(self.macros_path)
 
         # Layer 0: Voice Guard ("Старт SkyJet" -> codeword verification)
@@ -516,11 +580,12 @@ def create_server(
     port: int = 8080,
     macros_path: Path = MACROS_FILE,
     habits_path: Path = HABITS_FILE,
+    contacts_path: Path = CONTACTS_FILE,
 ) -> ThreadingHTTPServer:
     handler_cls = type(
         "BoundSkyJetHandler",
         (SkyJetHandler,),
-        {"macros_path": macros_path, "habits_path": habits_path},
+        {"macros_path": macros_path, "habits_path": habits_path, "contacts_path": contacts_path},
     )
     return ThreadingHTTPServer((host, port), handler_cls)
 
