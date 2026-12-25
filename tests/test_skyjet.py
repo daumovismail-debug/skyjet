@@ -160,12 +160,15 @@ class TestLocalRouter(unittest.TestCase):
         self.assertIn("5 вечера", multi["message"])
 
         fake_wa = [
-            {"id": "77011112233@c.us", "name": "Mama"},
-            {"id": "77024445566@c.us", "name": "Папа"},
+            {"id": "77000000001@c.us", "name": "Ерканат", "contactName": "Ерканат"},
+            {"id": "77000000002@c.us", "name": "Асель", "contactName": "Улкен Мама"},
+            {"id": "77011112233@c.us", "name": "Aida", "contactName": "Мама ❤️"},
+            {"id": "77000000003@c.us", "name": "Папа 2 Номер", "contactName": "Папа 2 Номер"},
+            {"id": "77024445566@c.us", "name": "Аслан", "contactName": "Папа"},
         ]
         found_m = find_whatsapp_chat_id("маме", wa_contacts=fake_wa)
         found_p = find_whatsapp_chat_id("папе", wa_contacts=fake_wa)
-        self.assertEqual(found_m, ("77011112233@c.us", "Mama"))
+        self.assertEqual(found_m, ("77011112233@c.us", "Мама ❤️"))
         self.assertEqual(found_p, ("77024445566@c.us", "Папа"))
         wa_sc = route_local_command("Открой WhatsApp напиши маме Привет", contacts=contacts, shortcut_send=True)
         self.assertIsNotNone(wa_sc)

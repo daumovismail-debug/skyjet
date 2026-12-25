@@ -38,13 +38,13 @@ def _norm_name(text: str) -> str:
     return re.sub(r"[^\w\s]", " ", (text or "").lower(), flags=re.UNICODE).strip()
 
 
-# Russian + translit aliases so "маме" finds "Мама", "Mama", "Апа", "Mom", etc.
+# Safe word-level aliases (NEVER short substrings that collide with names like "Ерканат")
 CONTACT_SYNONYMS: Dict[str, List[str]] = {
-    "мам": ["мам", "mama", "mom", "апа", "ана", "мамул", "мамоч"],
-    "пап": ["пап", "papa", "dad", "аке", "әке", "отец", "папул"],
-    "брат": ["брат", "bro", "ага", "аға"],
-    "сестр": ["сестр", "sis", "апай", "тате"],
-    "жен": ["жен", "wife", "любим"],
+    "мам": ["мама", "мамочка", "мамуля", "mama", "mom", "mommy"],
+    "пап": ["папа", "папочка", "папуля", "papa", "dad", "daddy", "отец"],
+    "брат": ["брат", "братишка", "bro"],
+    "сестр": ["сестра", "сестрёнка", "сестренка", "sis"],
+    "жен": ["жена", "wife"],
     "муж": ["муж", "husband"],
 }
 
@@ -72,17 +72,47 @@ def fetch_whatsapp_contacts(force: bool = False, timeout: int = 8) -> List[Dict[
     return list(_CONTACTS_CACHE["items"])
 
 
-def _candidate_stems(query: str) -> List[str]:
+def _candidate_tokens(query: str) -> Tuple[List[str], List[str]]:
+    """Return (exact_words, prefix_stems) for safe word-level contact matching."""
     q = _norm_name(query)
     if not q:
-        return []
-    stems = [q]
+        return [], []
+    exact: List[str] = [q]
+    stems: List[str] = [q]
     if len(q) >= 4 and q[-1] in ("е", "у", "ю", "и", "а", "я"):
         stems.append(q[:-1])
+        # Common Russian dative -> nominative ("маме" -> "мама", "папе" -> "папа")
+        if q.endswith("е"):
+            exact.append(q[:-1] + "а")
+        elif q.endswith("у"):
+            exact.append(q[:-1])
     for key, syns in CONTACT_SYNONYMS.items():
-        if q.startswith(key) or any(q.startswith(s) for s in syns):
-            stems.extend(syns)
-    return list(dict.fromkeys(s for s in stems if len(s) >= 2))
+        if q.startswith(key) or q in syns:
+            exact.extend(syns)
+            stems.append(key)
+    return list(dict.fromkeys(exact)), list(dict.fromkeys(s for s in stems if len(s) >= 3))
+
+
+def _score_label(label: str, exact_words: List[str], stems: List[str], field_bonus: int) -> int:
+    words = [w for w in _norm_name(label).split() if w]
+    if not words:
+        return 0
+    # Best: single-word contactName equals target exactly (e.g. "Мама ❤️" -> ["мама"], "Папа" -> ["папа"])
+    if len(words) == 1 and words[0] in exact_words:
+        return 100 + field_bonus
+    # Single-word starts with stem (e.g. "Мамочка")
+    if len(words) == 1 and any(words[0].startswith(s) for s in stems):
+        return 85 + field_bonus
+    # Multi-word starts with exact word (e.g. "Папа 2 Номер")
+    if words[0] in exact_words:
+        return 70 + field_bonus
+    # Multi-word contains exact word (e.g. "Улкен Мама")
+    if any(w in exact_words for w in words):
+        return 55 + field_bonus
+    # Multi-word contains word starting with stem (len >= 4 to avoid false positives)
+    if any(len(s) >= 4 and w.startswith(s) for w in words for s in stems):
+        return 40 + field_bonus
+    return 0
 
 
 def find_whatsapp_chat_id(
@@ -90,34 +120,46 @@ def find_whatsapp_chat_id(
     local_contacts: Optional[List[Dict[str, Any]]] = None,
     wa_contacts: Optional[List[Dict[str, Any]]] = None,
 ) -> Optional[Tuple[str, str]]:
-    """Resolve a spoken recipient ('маме', 'папе', '+7701...') to (chatId, display_name)."""
+    """Resolve a spoken recipient ('маме', 'папе', '+7701...') to best (chatId, display_name)."""
     # 1. Direct phone number spoken
     digits = _normalize_digits(target_name)
     if len(digits) >= 10:
         return f"{digits}@c.us", f"+{digits}"
 
-    stems = _candidate_stems(target_name)
-    if not stems:
+    exact_words, stems = _candidate_tokens(target_name)
+    if not exact_words and not stems:
         return None
 
-    # 2. Check saved SkyJet contacts first (highest priority, user explicitly saved them)
-    for c in local_contacts or []:
-        cname = _norm_name(str(c.get("name") or ""))
-        phone = _normalize_digits(str(c.get("phone") or ""))
-        if phone and cname and any(s in cname or cname.startswith(s) for s in stems):
-            return f"{phone}@c.us", str(c.get("name") or target_name)
+    best_score = 0
+    best_match: Optional[Tuple[str, str]] = None
 
-    # 3. Search real WhatsApp contacts fetched from linked Green-API instance
+    # 2. Check saved SkyJet contacts first (+20 priority bonus)
+    for c in local_contacts or []:
+        cname = str(c.get("name") or "").strip()
+        phone = _normalize_digits(str(c.get("phone") or ""))
+        if not phone or not cname:
+            continue
+        sc = _score_label(cname, exact_words, stems, field_bonus=20)
+        if sc > best_score:
+            best_score = sc
+            best_match = (f"{phone}@c.us", cname)
+
+    # 3. Search real WhatsApp contacts (prioritize phonebook `contactName` over profile `name`!)
     contacts = wa_contacts if wa_contacts is not None else fetch_whatsapp_contacts()
     for c in contacts:
         cid = str(c.get("id") or "")
         if not cid.endswith("@c.us"):
             continue
-        display = str(c.get("name") or c.get("contactName") or "").strip()
-        norm_disp = _norm_name(display)
-        if norm_disp and any(s in norm_disp for s in stems):
-            return cid, display or target_name
-    return None
+        contact_name = str(c.get("contactName") or "").strip()
+        profile_name = str(c.get("name") or "").strip()
+        sc1 = _score_label(contact_name, exact_words, stems, field_bonus=15) if contact_name else 0
+        sc2 = _score_label(profile_name, exact_words, stems, field_bonus=0) if profile_name else 0
+        sc = max(sc1, sc2)
+        if sc > best_score:
+            best_score = sc
+            best_match = (cid, contact_name or profile_name or target_name)
+
+    return best_match
 
 
 def send_whatsapp_message(chat_id: str, message: str, timeout: int = 10) -> Dict[str, Any]:
