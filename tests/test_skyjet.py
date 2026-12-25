@@ -393,6 +393,23 @@ class TestLiveHTTPServer(unittest.TestCase):
         self.assertEqual(d7["action"], "open_url")
         self.assertIn("tg://msg?to=%2B79991112233", d7["url"])
 
+        # Self-learning autopilot in /api/shortcut: 3 repeats promote -> 4th runs on autopilot!
+        for n in range(1, 4):
+            st_l, dl = self._post_json("/api/shortcut", {"text": "Сделай яркость на 70"})
+            self.assertEqual(st_l, 200)
+            self.assertEqual(dl["habit_count"], n)
+            self.assertEqual(dl["auto_promoted"], n == 3)
+
+        st_ap, dap = self._post_json("/api/shortcut", {"text": "Сделай яркость на 70"})
+        self.assertEqual(st_ap, 200)
+        self.assertEqual(dap["engine"], "autopilot")
+        self.assertTrue(dap["autopilot"])
+
+        st_rep, drep = self._post_json("/api/shortcut", {"text": "Что на автомате"})
+        self.assertEqual(st_rep, 200)
+        self.assertEqual(drep["action"], "speak")
+        self.assertIn("На автомате", drep["reply"])
+
 
 if __name__ == "__main__":
     unittest.main()

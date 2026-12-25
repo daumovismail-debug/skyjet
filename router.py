@@ -779,6 +779,12 @@ def route_ios_shortcut_action(
     if norm in ("стоп", "хватит", "отбой", "выход", "закончили", "пока", "stop"):
         return _flat("stop", "Выключаюсь.", continue_loop=False)
 
+    # 1b. Self-learning stats & repeat
+    if re.search(r"(?:мои\s+привычки|что\s+на\s+автомате|какие\s+автоматы|статистика|чему\s+ты\s+научился)", norm):
+        return _flat("habits_report", "")
+    if norm in ("повтори", "еще раз", "ещё раз", "repeat"):
+        return _flat("repeat_last", "")
+
     # 2. Volume control ("громкость 50", "сделай тише", "сделай громче", "выключи звук")
     vol_num = re.search(r"(?:громкост\w*|звук)\s*(?:на)?\s*(\d{1,3})", norm)
     if vol_num:

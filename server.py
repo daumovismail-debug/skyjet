@@ -363,9 +363,54 @@ class SkyJetHandler(BaseHTTPRequestHandler):
 
             # Layer 1: Native iOS system action (< 2ms)
             if not screenshot:
+                # Handle "Повтори" by replaying last spoken command
+                norm_in = " ".join(text.lower().split())
+                if norm_in in ("повтори", "еще раз", "ещё раз", "repeat") and _RECENT_SHORTCUTS:
+                    text = _RECENT_SHORTCUTS[-1]["text"]
+
+                # Check already-promoted autopilot automations first!
+                promoted_macros = load_macros(self.macros_path)
+                matched_auto = next(
+                    (m for m in promoted_macros if m.get("trigger") and m["trigger"] == " ".join(text.lower().split()) and m.get("shortcut_payload")),
+                    None,
+                )
+                if matched_auto is not None:
+                    sc_res = dict(matched_auto["shortcut_payload"])
+                    sc_res["engine"] = "autopilot"
+                    sc_res["autopilot"] = True
+                    # If it's a WhatsApp autopilot command and Green-API is active, dispatch live again!
+                    if sc_res.get("orig_action") == "send_whatsapp" and is_green_api_configured():
+                        sc_res = self._dispatch_autonomous_whatsapp_shortcut(sc_res, contacts)
+                    h_info = record_habit(text, sc_res.get("actions", []), habits_path=self.habits_path, macros_path=self.macros_path)
+                    sc_res["habit_count"] = h_info["count"]
+                    _RECENT_SHORTCUTS.append({"text": text, "action": sc_res.get("action"), "target_query": sc_res.get("target_query", "")})
+                    del _RECENT_SHORTCUTS[:-20]
+                    self._send_json(HTTPStatus.OK, sc_res)
+                    return
+
                 sc_res = route_ios_shortcut_action(text, contacts=contacts)
                 if sc_res is not None:
-                    if sc_res.get("action") == "save_contact":
+                    if sc_res.get("action") == "habits_report":
+                        habits = load_habits(self.habits_path)
+                        autos = [h for h in habits if h.get("promoted")]
+                        if not habits:
+                            reply = "Я пока только учусь — просто говори команды, и самые частые я переведу на автомат."
+                        else:
+                            top_str = ", ".join(f"«{h['phrase']}» ({h['count']} раза)" for h in habits[:3])
+                            reply = f"На автомате уже {len(autos)} команд. Чаще всего ты говоришь: {top_str}."
+                        sc_res["action"] = "speak"
+                        sc_res["reply"] = reply
+                        self._send_json(HTTPStatus.OK, sc_res)
+                        return
+
+                    if sc_res.get("action") == "repeat_last":
+                        sc_res["action"] = "speak"
+                        sc_res["reply"] = "Пока нечего повторять — скажи команду."
+                        self._send_json(HTTPStatus.OK, sc_res)
+                        return
+
+                    orig_action = sc_res.get("action")
+                    if orig_action == "save_contact":
                         upsert_contact(
                             name=sc_res.get("target", ""),
                             phone=sc_res.get("phone", ""),
@@ -373,8 +418,30 @@ class SkyJetHandler(BaseHTTPRequestHandler):
                             contacts_path=self.contacts_path,
                         )
                         sc_res["action"] = "speak"
-                    elif sc_res.get("action") == "send_whatsapp" and is_green_api_configured():
+                    elif orig_action == "send_whatsapp" and is_green_api_configured():
                         sc_res = self._dispatch_autonomous_whatsapp_shortcut(sc_res, contacts)
+
+                    # Self-learning: track frequency and auto-promote repeated commands after 3 repeats!
+                    if orig_action not in ("stop", "save_contact", "habits_report", "repeat_last"):
+                        sc_payload = dict(sc_res)
+                        sc_payload["orig_action"] = orig_action
+                        h_info = record_habit(
+                            text,
+                            [{"type": orig_action or "speak", "label": text}],
+                            habits_path=self.habits_path,
+                            macros_path=self.macros_path,
+                        )
+                        sc_res["habit_count"] = h_info["count"]
+                        sc_res["auto_promoted"] = h_info["auto_promoted"]
+                        if h_info["auto_promoted"]:
+                            macros = load_macros(self.macros_path)
+                            norm_key = " ".join(text.lower().split())
+                            for m in macros:
+                                if m.get("trigger") == norm_key:
+                                    m["shortcut_payload"] = sc_payload
+                            save_macros(macros, self.macros_path)
+                            sc_res["reply"] = str(sc_res.get("reply") or "") + " Запомнил эту команду на автомат."
+
                     _RECENT_SHORTCUTS.append({"text": text, "action": sc_res.get("action"), "target_query": sc_res.get("target_query", "")})
                     del _RECENT_SHORTCUTS[:-20]
                     self._send_json(HTTPStatus.OK, sc_res)
@@ -396,22 +463,39 @@ class SkyJetHandler(BaseHTTPRequestHandler):
                     flat_action = "open_url"
                     open_url = str(act.get("url") or "")
                     break
-            self._send_json(
-                HTTPStatus.OK,
-                {
-                    "engine": ai.get("engine", "gemini"),
-                    "action": flat_action,
-                    "reply": ai.get("reply", "Готово."),
-                    "target": "",
-                    "phone": "",
-                    "message": "",
-                    "app": "",
-                    "url": open_url,
-                    "value": 0,
-                    "continue_loop": True,
-                    "latency_ms": ai.get("latency_ms", 0),
-                },
-            )
+            ai_sc = {
+                "engine": ai.get("engine", "gemini"),
+                "action": flat_action,
+                "reply": ai.get("reply", "Готово."),
+                "target": "",
+                "phone": "",
+                "message": "",
+                "app": "",
+                "url": open_url,
+                "value": 0,
+                "continue_loop": True,
+                "latency_ms": ai.get("latency_ms", 0),
+            }
+            if text:
+                h_info = record_habit(
+                    text,
+                    ai.get("actions") or [{"type": flat_action, "label": text}],
+                    habits_path=self.habits_path,
+                    macros_path=self.macros_path,
+                )
+                ai_sc["habit_count"] = h_info["count"]
+                ai_sc["auto_promoted"] = h_info["auto_promoted"]
+                if h_info["auto_promoted"]:
+                    macros = load_macros(self.macros_path)
+                    norm_key = " ".join(text.lower().split())
+                    for m in macros:
+                        if m.get("trigger") == norm_key:
+                            m["shortcut_payload"] = dict(ai_sc)
+                    save_macros(macros, self.macros_path)
+                    ai_sc["reply"] = str(ai_sc["reply"]) + " Запомнил этот запрос на автомат."
+                _RECENT_SHORTCUTS.append({"text": text, "action": ai_sc["action"], "target_query": ""})
+                del _RECENT_SHORTCUTS[:-20]
+            self._send_json(HTTPStatus.OK, ai_sc)
             return
 
         if path == "/api/voice":

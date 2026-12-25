@@ -253,7 +253,12 @@ def build_shortcut_plist() -> dict:
     call_contact_id = str(uuid.uuid4()).upper()
 
     actions = [
-        # Continuous autonomous voice loop for background actions (Q&A, volume, brightness, flashlight, reminders, SMS)
+        # 0. Dismiss Siri immediately so "Привет Siri, Комета" NEVER hangs on "Какой текст?" and hands clean mic to Dictate Text!
+        {
+            "WFWorkflowActionIdentifier": "is.workflow.actions.dismisssiri",
+            "WFWorkflowActionParameters": {},
+        },
+        # Continuous autonomous voice loop for background actions (Q&A, volume, brightness, flashlight, reminders, SMS, WhatsApp)
         {
             "WFWorkflowActionIdentifier": "is.workflow.actions.repeat.count",
             "WFWorkflowActionParameters": {
