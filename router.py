@@ -77,7 +77,7 @@ APP_SCHEMES_IOS: Dict[str, Dict[str, str]] = {
     "safari": {
         "name": "Safari",
         "url": "https://www.google.com",
-        "aliases": "браузер|сафари|safari",
+        "aliases": "браузер|сафари|safari|гугл|google",
     },
     "tiktok": {
         "name": "TikTok",
@@ -659,6 +659,13 @@ def route_local_command(
     return result
 
 
+def _normalize_phone_digits(raw: str) -> str:
+    digits = re.sub(r"[^\d]", "", raw or "")
+    if len(digits) == 11 and digits.startswith("8"):
+        digits = "7" + digits[1:]
+    return digits
+
+
 def _russian_contact_query(raw_name: str) -> str:
     """Convert Russian inflected name ('маме', 'папе', 'Артёму') into a Contact search stem ('Мам', 'Пап', 'Артём')."""
     w = _normalize(raw_name)
@@ -881,8 +888,9 @@ def route_ios_shortcut_action(
                 app="Telegram",
                 url=f"tg://msg?text={encoded}",
             )
+        digits_wa = _normalize_phone_digits(phone)
         encoded_wa = urllib.parse.quote(body_text)
-        wa_url = f"https://wa.me/{re.sub(r'[^0-9]', '', phone)}?text={encoded_wa}" if phone else f"whatsapp://send?text={encoded_wa}"
+        wa_url = f"https://wa.me/{digits_wa}?text={encoded_wa}" if digits_wa else f"whatsapp://send?text={encoded_wa}"
         return _flat(
             "send_whatsapp",
             f"Отправляю в WhatsApp для {recipient}: {body_text}.",
