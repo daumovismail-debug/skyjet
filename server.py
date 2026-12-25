@@ -151,7 +151,13 @@ class SkyJetHandler(BaseHTTPRequestHandler):
         self.send_header("Access-Control-Allow-Headers", "Content-Type")
         self.end_headers()
 
+    def do_HEAD(self) -> None:
+        self._handle_get(head_only=True)
+
     def do_GET(self) -> None:
+        self._handle_get(head_only=False)
+
+    def _handle_get(self, head_only: bool = False) -> None:
         parsed = urlparse(self.path)
         path = parsed.path
 
@@ -201,7 +207,7 @@ class SkyJetHandler(BaseHTTPRequestHandler):
         elif candidate.suffix == ".svg":
             mime = "image/svg+xml"
         elif is_binary:
-            mime = "application/octet-stream"
+            mime = "application/x-apple-shortcuts"
         content = candidate.read_bytes()
         # Inline CSS and JS into index.html so mobile Safari loads in 1 round-trip
         if candidate.name == "index.html":
@@ -230,6 +236,7 @@ class SkyJetHandler(BaseHTTPRequestHandler):
         if is_binary:
             self.send_header("Content-Type", mime)
             self.send_header("Content-Disposition", f'attachment; filename="{candidate.name}"')
+            self.send_header("X-Content-Type-Options", "nosniff")
         else:
             self.send_header("Content-Type", f"{mime or 'application/octet-stream'}; charset=utf-8")
         if compressed:
@@ -237,7 +244,8 @@ class SkyJetHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(content)))
         self.send_header("Cache-Control", "no-cache" if candidate.name == "index.html" else "public, max-age=86400")
         self.end_headers()
-        self.wfile.write(content)
+        if not head_only:
+            self.wfile.write(content)
 
     def do_POST(self) -> None:
         parsed = urlparse(self.path)

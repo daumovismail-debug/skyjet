@@ -321,9 +321,16 @@ class TestLiveHTTPServer(unittest.TestCase):
         self.assertEqual(st_page, 200)
         self.assertIn("СкайДжет".encode("utf-8"), html)
 
-        st_sc, sc_bytes, _ = self._get("/SkyJet.shortcut")
+        st_sc, sc_bytes, sc_ctype = self._get("/SkyJet.shortcut")
         self.assertEqual(st_sc, 200)
         self.assertGreater(len(sc_bytes), 5000)
+        self.assertIn("application/x-apple-shortcuts", sc_ctype)
+
+        head_req = urllib.request.Request(self.base + "/SkyJet.shortcut", method="HEAD")
+        with urllib.request.urlopen(head_req, timeout=5) as hresp:
+            self.assertEqual(hresp.status, 200)
+            self.assertEqual(hresp.headers.get("Content-Type"), "application/x-apple-shortcuts")
+            self.assertEqual(hresp.headers.get("X-Content-Type-Options"), "nosniff")
 
         st1, d1 = self._post_json(
             "/api/shortcut",
