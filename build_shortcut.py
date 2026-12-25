@@ -1,8 +1,9 @@
-"""Build and Apple-sign static/SkyJet.shortcut for 1-tap iPhone installation."""
+"""Build and Apple-sign static/Комета.shortcut (and SkyJet.shortcut) with full WhatsApp auto-send."""
 
 from __future__ import annotations
 
 import plistlib
+import shutil
 import subprocess
 import uuid
 from pathlib import Path
@@ -11,21 +12,29 @@ from pathlib import Path
 ENDPOINT_URL = "https://skyjet-voice.onrender.com/api/shortcut"
 
 
-def _token_string(var_uuid: str, var_name: str):
+def _token_string(var_uuid: str, var_name: str, coercion_class: str = ""):
+    att = {"OutputName": var_name, "OutputUUID": var_uuid, "Type": "ActionOutput"}
+    if coercion_class:
+        att["Aggrandizements"] = [
+            {"CoercionItemClass": coercion_class, "Type": "WFCoercionVariableAggrandizement"}
+        ]
     return {
         "Value": {
-            "attachmentsByRange": {
-                "{0, 1}": {"OutputName": var_name, "OutputUUID": var_uuid, "Type": "ActionOutput"}
-            },
+            "attachmentsByRange": {"{0, 1}": att},
             "string": "\ufffc",
         },
         "WFSerializationType": "WFTextTokenString",
     }
 
 
-def _token_attachment(var_uuid: str, var_name: str):
+def _token_attachment(var_uuid: str, var_name: str, coercion_class: str = ""):
+    val = {"OutputName": var_name, "OutputUUID": var_uuid, "Type": "ActionOutput"}
+    if coercion_class:
+        val["Aggrandizements"] = [
+            {"CoercionItemClass": coercion_class, "Type": "WFCoercionVariableAggrandizement"}
+        ]
     return {
-        "Value": {"OutputName": var_name, "OutputUUID": var_uuid, "Type": "ActionOutput"},
+        "Value": val,
         "WFSerializationType": "WFTextTokenAttachment",
     }
 
@@ -43,7 +52,7 @@ def _get_dict_key(dict_uuid: str, dict_name: str, key: str, out_uuid: str, out_n
 
 
 def _find_contact_by_name(query_uuid: str, query_name: str, out_uuid: str, out_name: str):
-    """Find Contacts in iPhone's native Address Book where Name contains `target_query`."""
+    """Find Contact in iPhone's native Address Book where Name contains `target_query`."""
     return {
         "WFWorkflowActionIdentifier": "is.workflow.actions.filter.contacts",
         "WFWorkflowActionParameters": {
@@ -60,7 +69,7 @@ def _find_contact_by_name(query_uuid: str, query_name: str, out_uuid: str, out_n
                             "Property": "Name",
                             "Removable": True,
                             "Values": {
-                                "String": _token_string(query_uuid, query_name),
+                                "String": _token_string(query_uuid, query_name, "WFStringContentItem"),
                             },
                         }
                     ],
@@ -72,18 +81,19 @@ def _find_contact_by_name(query_uuid: str, query_name: str, out_uuid: str, out_n
 
 
 def _if_equals(var_uuid: str, var_name: str, expected: str, inner_actions: list):
+    """Properly typed Text 'If <var> is <expected>' block (never shows red 'is' on iOS 18+)."""
     gid = str(uuid.uuid4()).upper()
     return [
         {
             "WFWorkflowActionIdentifier": "is.workflow.actions.conditional",
             "WFWorkflowActionParameters": {
                 "GroupingIdentifier": gid,
-                "WFCondition": 4,  # equals
+                "WFCondition": 4,  # is (exact string match)
                 "WFConditionalActionString": expected,
                 "WFControlFlowMode": 0,
                 "WFInput": {
                     "Type": "Variable",
-                    "Variable": _token_attachment(var_uuid, var_name),
+                    "Variable": _token_attachment(var_uuid, var_name, "WFStringContentItem"),
                 },
             },
         },
@@ -122,7 +132,7 @@ def build_shortcut_plist() -> dict:
                 "WFRepeatCount": 20,
             },
         },
-        # 1. Native Apple Dictation (Russian, stops right after short pause)
+        # 1. Native Apple Dictation (Russian, stops right after a short pause)
         {
             "WFWorkflowActionIdentifier": "is.workflow.actions.dictatetext",
             "WFWorkflowActionParameters": {
@@ -171,7 +181,7 @@ def build_shortcut_plist() -> dict:
             "WFWorkflowActionParameters": {
                 "WFSpeakTextLanguage": "ru-RU",
                 "WFSpeakTextRate": 0.52,
-                "WFSpeakTextText": _token_string(reply_id, "Ответ"),
+                "WFSpeakTextText": _token_string(reply_id, "Ответ", "WFStringContentItem"),
                 "WFSpeakTextWait": True,
             },
         },
@@ -182,7 +192,29 @@ def build_shortcut_plist() -> dict:
             "stop",
             [{"WFWorkflowActionIdentifier": "is.workflow.actions.exit", "WFWorkflowActionParameters": {}}],
         ),
-        # 6. Native iMessage / SMS auto-send (finds contact in iPhone Address Book & sends WITHOUT tapping!)
+        # 6. Native WhatsApp auto-send (Find Contact + SendMessageIntent with ShowWhenRun = False!)
+        *_if_equals(
+            action_id,
+            "Действие",
+            "send_whatsapp",
+            [
+                _find_contact_by_name(query_id, "Имя контакта", wa_contact_id, "Контакт WhatsApp"),
+                {
+                    "WFWorkflowActionIdentifier": "net.whatsapp.WhatsApp.SendMessageIntent",
+                    "WFWorkflowActionParameters": {
+                        "IntentAppDefinition": {
+                            "BundleIdentifier": "net.whatsapp.WhatsApp",
+                            "Name": "WhatsApp",
+                            "TeamIdentifier": "57T9237FN3",
+                        },
+                        "ShowWhenRun": False,
+                        "content": _token_string(msg_id, "Текст", "WFStringContentItem"),
+                        "recipients": _token_attachment(wa_contact_id, "Контакт WhatsApp"),
+                    },
+                },
+            ],
+        ),
+        # 7. Native iMessage / SMS auto-send (ShowWhenRun = False)
         *_if_equals(
             action_id,
             "Действие",
@@ -194,33 +226,7 @@ def build_shortcut_plist() -> dict:
                     "WFWorkflowActionParameters": {
                         "ShowWhenRun": False,
                         "WFSendMessageActionRecipients": _token_attachment(sms_contact_id, "Контакт SMS"),
-                        "WFSendMessageContent": _token_string(msg_id, "Текст"),
-                    },
-                },
-            ],
-        ),
-        # 7. WhatsApp send branch — ALREADY finds contact in iPhone Contacts!
-        *_if_equals(
-            action_id,
-            "Действие",
-            "send_whatsapp",
-            [
-                _find_contact_by_name(query_id, "Имя контакта", wa_contact_id, "Контакт WhatsApp"),
-                {
-                    "WFWorkflowActionIdentifier": "is.workflow.actions.comment",
-                    "WFWorkflowActionParameters": {
-                        "WFCommentActionText": (
-                            "Для мгновенной авто-отправки в WhatsApp без нажатия: "
-                            "нажми + ниже, выбери WhatsApp → «Отправить сообщение», "
-                            "укажи Сообщение = Текст, Получатели = Контакт WhatsApp, "
-                            "выключи «Показывать при запуске» и удали блок «Открыть URL» ниже."
-                        )
-                    },
-                },
-                {
-                    "WFWorkflowActionIdentifier": "is.workflow.actions.openurl",
-                    "WFWorkflowActionParameters": {
-                        "WFInput": _token_attachment(url_id, "Ссылка"),
+                        "WFSendMessageContent": _token_string(msg_id, "Текст", "WFStringContentItem"),
                     },
                 },
             ],
@@ -240,7 +246,7 @@ def build_shortcut_plist() -> dict:
                 },
             ],
         ),
-        # 9. Native Set Volume
+        # 9. Native Set Volume (typed Number)
         *_if_equals(
             action_id,
             "Действие",
@@ -249,12 +255,12 @@ def build_shortcut_plist() -> dict:
                 {
                     "WFWorkflowActionIdentifier": "is.workflow.actions.setvolume",
                     "WFWorkflowActionParameters": {
-                        "WFVolume": _token_attachment(val_id, "Уровень"),
+                        "WFVolume": _token_attachment(val_id, "Уровень", "WFNumberContentItem"),
                     },
                 }
             ],
         ),
-        # 10. Native Set Brightness
+        # 10. Native Set Brightness (typed Number)
         *_if_equals(
             action_id,
             "Действие",
@@ -263,7 +269,7 @@ def build_shortcut_plist() -> dict:
                 {
                     "WFWorkflowActionIdentifier": "is.workflow.actions.setbrightness",
                     "WFWorkflowActionParameters": {
-                        "WFBrightness": _token_attachment(val_id, "Уровень"),
+                        "WFBrightness": _token_attachment(val_id, "Уровень", "WFNumberContentItem"),
                     },
                 }
             ],
@@ -289,7 +295,7 @@ def build_shortcut_plist() -> dict:
                 {
                     "WFWorkflowActionIdentifier": "is.workflow.actions.addnewreminder",
                     "WFWorkflowActionParameters": {
-                        "WFCalendarItemTitle": _token_string(msg_id, "Текст"),
+                        "WFCalendarItemTitle": _token_string(msg_id, "Текст", "WFStringContentItem"),
                     },
                 }
             ],
@@ -303,7 +309,7 @@ def build_shortcut_plist() -> dict:
                 {
                     "WFWorkflowActionIdentifier": "is.workflow.actions.openurl",
                     "WFWorkflowActionParameters": {
-                        "WFInput": _token_attachment(url_id, "Ссылка"),
+                        "WFInput": _token_attachment(url_id, "Ссылка", "WFURLContentItem"),
                     },
                 }
             ],
@@ -316,7 +322,7 @@ def build_shortcut_plist() -> dict:
                 {
                     "WFWorkflowActionIdentifier": "is.workflow.actions.openurl",
                     "WFWorkflowActionParameters": {
-                        "WFInput": _token_attachment(url_id, "Ссылка"),
+                        "WFInput": _token_attachment(url_id, "Ссылка", "WFURLContentItem"),
                     },
                 }
             ],
@@ -351,18 +357,20 @@ def build_shortcut_plist() -> dict:
 
 def main() -> None:
     base = Path(__file__).resolve().parent
-    unsigned = base / "data" / "SkyJet.unsigned.shortcut"
-    signed = base / "static" / "SkyJet.shortcut"
+    unsigned = base / "data" / "Комета.unsigned.shortcut"
+    signed_cometa = base / "static" / "Комета.shortcut"
+    signed_skyjet = base / "static" / "SkyJet.shortcut"
     unsigned.parent.mkdir(parents=True, exist_ok=True)
     with unsigned.open("wb") as fh:
         plistlib.dump(build_shortcut_plist(), fh, fmt=plistlib.FMT_BINARY)
 
     subprocess.run(
-        ["shortcuts", "sign", "--mode", "anyone", "--input", str(unsigned), "--output", str(signed)],
+        ["shortcuts", "sign", "--mode", "anyone", "--input", str(unsigned), "--output", str(signed_cometa)],
         check=True,
     )
+    shutil.copy2(signed_cometa, signed_skyjet)
     unsigned.unlink(missing_ok=True)
-    print(f"SIGNED OK: {signed} ({signed.stat().st_size} bytes)")
+    print(f"SIGNED OK: {signed_cometa} ({signed_cometa.stat().st_size} bytes)")
 
 
 if __name__ == "__main__":
