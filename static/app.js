@@ -221,7 +221,14 @@
 
     const meta = document.createElement("div");
     meta.className = "msg-meta";
-    const engineName = data.engine === "local" ? "⚡ Локально" : data.engine === "gemini" ? "✨ Gemini" : "ℹ️ Инфо";
+    const engineLabels = {
+      local: "⚡ Локально",
+      pattern: "⚡ Паттерн",
+      cache: "⚡ Кэш",
+      autopilot: "⚡ Автомат",
+      gemini: "✨ Gemini",
+    };
+    const engineName = engineLabels[data.engine] || "ℹ️ Инфо";
     const autoBadge = data.auto_promoted ? " · 🧠 В автомате!" : data.habit_count ? ` · ×${data.habit_count}` : "";
     meta.innerHTML = `<span>${engineName}${autoBadge}</span><span>${data.latency_ms ?? 0} ms</span>`;
     card.appendChild(meta);
@@ -249,10 +256,18 @@
 
     const badge = $("speedBadge");
     badge.classList.remove("hidden");
-    badge.textContent =
-      data.engine === "local"
-        ? `⚡ ${data.latency_ms ?? 0} ms (всего ${totalMs} ms) · Локально`
-        : `✨ ${totalMs} ms · Gemini`;
+    const isFast = ["local", "pattern", "cache", "autopilot"].includes(data.engine);
+    const fastLabel =
+      data.engine === "pattern"
+        ? "Паттерн"
+        : data.engine === "cache"
+          ? "Кэш"
+          : data.engine === "autopilot"
+            ? "Автомат"
+            : "Локально";
+    badge.textContent = isFast
+      ? `⚡ ${data.latency_ms ?? 0} ms (всего ${totalMs} ms) · ${fastLabel}`
+      : `✨ ${totalMs} ms · Gemini`;
 
     addFeedCard(cleaned || "🎤 Голос", data);
     updateGuardUI();
@@ -315,6 +330,7 @@
         body: JSON.stringify({
           text: cleaned,
           platform: "ios",
+          sessionId: "web-iphone",
           apiKey: state.apiKey,
           guardEnabled: state.guardEnabled,
           guardState: state.guardState,
@@ -373,6 +389,7 @@
           audio: audioB64,
           mimeType: mimeType || blob.type || "audio/mp4",
           platform: "ios",
+          sessionId: "web-iphone",
           apiKey: state.apiKey,
           guardEnabled: state.guardEnabled,
           guardState: state.guardState,
@@ -707,6 +724,78 @@
     } catch (_) {}
   }
 
+  async function loadBrainPanel() {
+    const summaryEl = $("brainStatsSummary");
+    const memEl = $("memoryList");
+    const thEl = $("thoughtsList");
+    if (!summaryEl || !memEl || !thEl) return;
+    try {
+      const [sRes, mRes, tRes] = await Promise.all([
+        fetch("/api/brain/stats"),
+        fetch("/api/memory"),
+        fetch("/api/thoughts"),
+      ]);
+      const stats = await sRes.json();
+      const mem = await mRes.json();
+      const th = await tRes.json();
+
+      const patterns = (stats.compiled_patterns || []).map((p) => `«${p.prefix}»`).join(", ");
+      summaryEl.innerHTML =
+        `⚡ Мгновенных ответов: <strong>${stats.fast_percent ?? 0}%</strong> · Средняя скорость: <strong>${stats.avg_latency_ms ?? 0} ms</strong><br>` +
+        `Запросов: ${stats.total_requests ?? 0} · Кэш: ${stats.cache_hits ?? 0} · Контакты WA в памяти: ${stats.contacts_cached ?? 0}` +
+        (patterns ? `<br>Выученные слова-триггеры: <strong>${patterns}</strong>` : "");
+
+      const facts = mem.facts || [];
+      memEl.innerHTML = "";
+      if (!facts.length) {
+        memEl.innerHTML = `<div style="color:#94a3b8;font-size:12px">Пусто — скажи: «Запомни, что...»</div>`;
+      } else {
+        facts.slice(0, 8).forEach((f) => {
+          const row = document.createElement("div");
+          row.className = "macro-item";
+          const txt = document.createElement("span");
+          txt.style.fontSize = "12px";
+          txt.textContent = f.text;
+          const del = document.createElement("button");
+          del.type = "button";
+          del.className = "chip-btn danger";
+          del.textContent = "✕";
+          del.addEventListener("click", async () => {
+            await fetch(`/api/memory/${encodeURIComponent(f.id)}`, { method: "DELETE" });
+            loadBrainPanel();
+          });
+          row.appendChild(txt);
+          row.appendChild(del);
+          memEl.appendChild(row);
+        });
+      }
+
+      const thoughts = th.thoughts || [];
+      thEl.innerHTML = "";
+      if (!thoughts.length) {
+        thEl.innerHTML = `<div style="color:#94a3b8;font-size:12px">Пусто — скажи: «Мысль: ...»</div>`;
+      } else {
+        thoughts.slice(0, 6).forEach((t) => {
+          const row = document.createElement("div");
+          row.className = "macro-item";
+          const wrap = document.createElement("div");
+          const body = document.createElement("div");
+          body.style.fontSize = "12px";
+          body.textContent = t.text;
+          const tag = document.createElement("small");
+          tag.style.color = "#38bdf8";
+          tag.textContent = (t.tags || []).map((x) => `#${x}`).join(" ");
+          wrap.appendChild(body);
+          wrap.appendChild(tag);
+          row.appendChild(wrap);
+          thEl.appendChild(row);
+        });
+      }
+    } catch (_) {
+      summaryEl.textContent = "Не удалось загрузить телеметрию мозга.";
+    }
+  }
+
   function renderContacts() {
     const box = $("contactsList");
     if (!box) return;
@@ -812,6 +901,7 @@
     $("settingsBtn").addEventListener("click", () => {
       loadVoices();
       renderContacts();
+      loadBrainPanel();
       $("codewordInput").value = state.codeword;
       $("guardToggle").checked = state.guardEnabled;
       $("apiKeyInput").value = state.apiKey;

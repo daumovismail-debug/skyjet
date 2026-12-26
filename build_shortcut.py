@@ -1,12 +1,12 @@
-"""Build and Apple-sign static/Комета.shortcut (and SkyJet.shortcut) v2.8.
+"""Build and Apple-sign static/Комета.shortcut (and SkyJet.shortcut) v4.0.
 
 100% native Apple Shortcuts actions only (zero guessed third-party intent schemas):
+- Dismiss Siri immediately (action #0) so "Привет Siri, Комета" hands mic cleanly to Dictate Text
 - Voice-only Dictate Text (never shows a keyboard input box)
-- Clean exit after opening external apps (nothing blocks Google / WhatsApp / Telegram)
-- Real iPhone Contact lookup -> phone extraction -> digit cleanup & KZ/RU 8->7 normalization
-  -> opens exact WhatsApp chat (wa.me/<digits>?text=...) & exact Telegram chat (tg://msg?to=+<digits>&text=...)
-- Native silent SMS/iMessage auto-send (ShowWhenRun=False)
-- Continuous autonomous voice loop for background commands (Google Q&A, volume, brightness, flashlight, reminders, SMS)
+- Persistent sessionId ("iphone-kometa") for multi-turn dialog memory & "Ответь ей: ..."
+- Autonomous server-side WhatsApp send & read + direct YouTube video playback + personal memory + «Мысли»
+- Native iOS Timer (is.workflow.actions.timer.start), Notes (com.apple.mobilenotes.SharingExtension),
+  Reminders, Volume, Brightness, Flashlight, Calls, SMS, and clean exit on app/URL launch
 """
 
 from __future__ import annotations
@@ -237,6 +237,7 @@ def build_shortcut_plist() -> dict:
     action_id = str(uuid.uuid4()).upper()
     url_id = str(uuid.uuid4()).upper()
     val_id = str(uuid.uuid4()).upper()
+    val_int_id = str(uuid.uuid4()).upper()
     msg_id = str(uuid.uuid4()).upper()
     enc_id = str(uuid.uuid4()).upper()
     query_id = str(uuid.uuid4()).upper()
@@ -296,7 +297,18 @@ def build_shortcut_plist() -> dict:
                                     "WFSerializationType": "WFTextTokenString",
                                 },
                                 "WFValue": _token_string(dictate_id, "Голос"),
-                            }
+                            },
+                            {
+                                "WFItemType": 0,
+                                "WFKey": {
+                                    "Value": {"string": "sessionId"},
+                                    "WFSerializationType": "WFTextTokenString",
+                                },
+                                "WFValue": {
+                                    "Value": {"string": "iphone-kometa"},
+                                    "WFSerializationType": "WFTextTokenString",
+                                },
+                            },
                         ]
                     },
                     "WFSerializationType": "WFDictionaryFieldValue",
@@ -308,6 +320,7 @@ def build_shortcut_plist() -> dict:
         _get_dict_key(resp_id, "Ответ SkyJet", "action", action_id, "Действие"),
         _get_dict_key(resp_id, "Ответ SkyJet", "url", url_id, "Ссылка"),
         _get_dict_key(resp_id, "Ответ SkyJet", "value_float", val_id, "Уровень"),
+        _get_dict_key(resp_id, "Ответ SkyJet", "value", val_int_id, "Минуты"),
         _get_dict_key(resp_id, "Ответ SkyJet", "message", msg_id, "Текст"),
         _get_dict_key(resp_id, "Ответ SkyJet", "message_encoded", enc_id, "ТекстURL"),
         _get_dict_key(resp_id, "Ответ SkyJet", "target_query", query_id, "Имя контакта"),
@@ -502,6 +515,41 @@ def build_shortcut_plist() -> dict:
                     "WFWorkflowActionIdentifier": "is.workflow.actions.addnewreminder",
                     "WFWorkflowActionParameters": {
                         "WFCalendarItemTitle": _token_string(msg_id, "Текст", "WFStringContentItem"),
+                    },
+                }
+            ],
+        ),
+        # 13b. Native Timer in minutes (stays in loop)
+        *_if_equals(
+            action_id,
+            "Действие",
+            "timer",
+            [
+                {
+                    "WFWorkflowActionIdentifier": "is.workflow.actions.timer.start",
+                    "WFWorkflowActionParameters": {
+                        "WFDuration": {
+                            "Value": {
+                                "Magnitude": _token_attachment(val_int_id, "Минуты", "WFNumberContentItem"),
+                                "Unit": "min",
+                            },
+                            "WFSerializationType": "WFQuantityFieldValue",
+                        },
+                    },
+                }
+            ],
+        ),
+        # 13c. Native Apple Note (stays in loop)
+        *_if_equals(
+            action_id,
+            "Действие",
+            "note",
+            [
+                {
+                    "WFWorkflowActionIdentifier": "com.apple.mobilenotes.SharingExtension",
+                    "WFWorkflowActionParameters": {
+                        "ShowWhenRun": False,
+                        "WFCreateNoteInput": _token_string(msg_id, "Текст", "WFStringContentItem"),
                     },
                 }
             ],

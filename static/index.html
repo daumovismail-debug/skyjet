@@ -19,7 +19,7 @@
       <div class="brand">
         <img src="/icon.svg" alt="SkyJet" class="brand-icon" />
         <div>
-          <div class="brand-title">SkyJet <small style="font-size:11px;color:#38bdf8;font-weight:500">v2.5</small></div>
+          <div class="brand-title">SkyJet <small style="font-size:11px;color:#38bdf8;font-weight:500">v4.0</small></div>
           <div class="brand-sub" id="statusPill">Готов к голосу · iPhone</div>
         </div>
       </div>
@@ -140,6 +140,14 @@
         <input id="contactPhone" type="tel" placeholder="Телефон для WhatsApp (напр. +79991234567)" />
         <input id="contactTg" type="text" placeholder="Telegram @username (необязательно)" />
         <button type="button" class="chip-btn" id="addContactBtn">+ Добавить контакт</button>
+      </div>
+      <div class="macro-form" id="brainPanel">
+        <h3>🧠 Мозг, память и скорость</h3>
+        <div id="brainStatsSummary" style="font-size:12px;color:#94a3b8;line-height:1.45">Загрузка телеметрии...</div>
+        <div style="margin-top:8px;font-size:12px;color:#cbd5e1;font-weight:600">Личная память (факты)</div>
+        <div id="memoryList" class="macros-list"></div>
+        <div style="margin-top:8px;font-size:12px;color:#cbd5e1;font-weight:600">💡 Поток «Мысли»</div>
+        <div id="thoughtsList" class="macros-list"></div>
       </div>
       <a href="/ios" class="chip-btn" style="text-align:center;text-decoration:none;border-color:#38bdf8;color:#38bdf8">📱 Системный режим iPhone (поверх всех приложений)</a>
       <button type="button" class="chip-btn" id="macrosBtn">Авто-команды и привычки</button>

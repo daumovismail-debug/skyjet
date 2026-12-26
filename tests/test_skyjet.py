@@ -9,9 +9,13 @@ import threading
 import unittest
 import urllib.request
 from pathlib import Path
+from unittest import mock
 
+import server as skyjet_server
+from build_shortcut import build_shortcut_plist
 from gemini_client import ask_gemini, parse_gemini_json
-from router import check_voice_guard, route_local_command
+from memory_engine import BrainMemory
+from router import check_voice_guard, route_ios_shortcut_action, route_local_command
 from server import create_server
 from whatsapp_client import find_whatsapp_chat_id
 
@@ -202,12 +206,14 @@ class TestLiveHTTPServer(unittest.TestCase):
         cls.macros_path = Path(cls.tmp.name) / "macros.json"
         cls.habits_path = Path(cls.tmp.name) / "habits.json"
         cls.contacts_path = Path(cls.tmp.name) / "contacts.json"
+        cls.brain_path = Path(cls.tmp.name) / "brain.json"
         cls.server = create_server(
             host="127.0.0.1",
             port=0,
             macros_path=cls.macros_path,
             habits_path=cls.habits_path,
             contacts_path=cls.contacts_path,
+            brain_path=cls.brain_path,
         )
         cls.port = cls.server.server_address[1]
         cls.base = f"http://127.0.0.1:{cls.port}"
@@ -409,6 +415,184 @@ class TestLiveHTTPServer(unittest.TestCase):
         self.assertEqual(st_rep, 200)
         self.assertEqual(drep["action"], "speak")
         self.assertIn("На автомате", drep["reply"])
+
+    def test_v4_trailing_app_memory_thoughts_context_youtube_and_compiler(self) -> None:
+        # 1. Trailing "в WhatsApp" cleanly stripped from message body
+        sc_wa = route_ios_shortcut_action("Напиши маме, что я сегодня покушал суп и наелся, в WhatsApp")
+        self.assertIsNotNone(sc_wa)
+        self.assertEqual(sc_wa["action"], "send_whatsapp")
+        self.assertEqual(sc_wa["targets"], ["маме"])
+        self.assertEqual(sc_wa["message"], "я сегодня покушал суп и наелся")
+        self.assertNotIn("whatsapp", sc_wa["message"].lower())
+
+        web_wa = route_local_command("Напиши маме, что я сегодня покушал суп и наелся, в WhatsApp")
+        self.assertIsNotNone(web_wa)
+        self.assertEqual(web_wa["message"], "я сегодня покушал суп и наелся")
+
+        # 2. Personal memory facts (add -> recall -> delete) over HTTP
+        st, d_add = self._post_json("/api/shortcut", {"text": "Запомни, что я живу в Актобе", "sessionId": "t-v4"})
+        self.assertEqual(st, 200)
+        self.assertIn("Актобе", d_add["reply"])
+
+        st, d_rec = self._post_json("/api/shortcut", {"text": "Что ты обо мне помнишь?", "sessionId": "t-v4"})
+        self.assertEqual(st, 200)
+        self.assertIn("Актобе", d_rec["reply"])
+
+        st, d_del = self._post_json("/api/shortcut", {"text": "Забудь про Актобе", "sessionId": "t-v4"})
+        self.assertEqual(st, 200)
+        self.assertIn("Удалил", d_del["reply"])
+
+        st_mem, mem_raw, _ = self._get("/api/memory")
+        self.assertEqual(st_mem, 200)
+        self.assertEqual(json.loads(mem_raw.decode("utf-8"))["facts"], [])
+
+        # 3. Future «Мысли» stream (voice save -> API filter -> voice recall)
+        st, d_th = self._post_json(
+            "/api/shortcut",
+            {"text": "Мысль: сделать приложение для идей и бизнеса", "sessionId": "t-v4"},
+        )
+        self.assertEqual(st, 200)
+        self.assertIn("Мысли", d_th["reply"])
+
+        st_th, th_raw, _ = self._get("/api/thoughts?q=%D0%B1%D0%B8%D0%B7%D0%BD%D0%B5%D1%81")
+        self.assertEqual(st_th, 200)
+        thoughts = json.loads(th_raw.decode("utf-8"))["thoughts"]
+        self.assertGreaterEqual(len(thoughts), 1)
+        self.assertIn("бизнес", thoughts[0]["tags"])
+
+        st, d_th_rec = self._post_json("/api/shortcut", {"text": "Мои мысли", "sessionId": "t-v4"})
+        self.assertEqual(st, 200)
+        self.assertIn("приложение для идей", d_th_rec["reply"])
+
+        # 4. Context session reply ("Ответь ей: ...") remembers last contact in session
+        st, _ = self._post_json(
+            "/api/shortcut",
+            {"text": "Напиши маме Привет", "sessionId": "ctx-sess"},
+        )
+        self.assertEqual(st, 200)
+        st, d_ctx = self._post_json(
+            "/api/shortcut",
+            {"text": "Ответь ей: скоро буду дома", "sessionId": "ctx-sess"},
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(d_ctx["action"], "send_whatsapp")
+        self.assertEqual(d_ctx["message"], "скоро буду дома")
+        self.assertTrue(d_ctx["target"].lower().startswith("мам"))
+
+        # 5. Direct YouTube play resolves videoId -> direct watch URL
+        with mock.patch.object(
+            skyjet_server,
+            "resolve_youtube_video",
+            return_value={"video_id": "abc12345678", "url": "https://www.youtube.com/watch?v=abc12345678", "title": "подкаст"},
+        ):
+            st, d_yt = self._post_json(
+                "/api/shortcut",
+                {"text": "Найди мне подкаст Соколовского в Ютубе и включи", "sessionId": "t-v4"},
+            )
+        self.assertEqual(st, 200)
+        self.assertEqual(d_yt["action"], "open_url")
+        self.assertEqual(d_yt["url"], "https://www.youtube.com/watch?v=abc12345678")
+        self.assertEqual(d_yt["video_id"], "abc12345678")
+
+        # 6. Mocked Gemini multi-tool execution + self-speeding pattern compiler + Q&A cache
+        fake_ai_send = {
+            "engine": "gemini",
+            "intent": "ai_plan",
+            "reply": "Готово, отправляю.",
+            "tools": [{"tool": "send_whatsapp", "targets": ["маме"], "message": "я дома"}],
+            "actions": [],
+            "needs_confirmation": False,
+            "latency_ms": 120.0,
+        }
+        with mock.patch.object(skyjet_server, "ask_gemini", return_value=fake_ai_send) as m_ai:
+            # First 2 uses teach SkyJet the user's custom trigger word "передай"
+            self._post_json("/api/shortcut", {"text": "Передай маме что я дома", "sessionId": "pat-s"})
+            self._post_json("/api/shortcut", {"text": "Передай маме что я в пути", "sessionId": "pat-s"})
+            self.assertEqual(m_ai.call_count, 2)
+            # 3rd use with a DIFFERENT contact/message runs locally via compiled pattern WITHOUT calling Gemini!
+            st_p, d_pat = self._post_json("/api/shortcut", {"text": "Передай папе скоро приеду", "sessionId": "pat-s"})
+            self.assertEqual(st_p, 200)
+            self.assertEqual(d_pat["engine"], "pattern")
+            self.assertEqual(d_pat["message"], "скоро приеду")
+            self.assertEqual(m_ai.call_count, 2)
+
+        # Gemini multi-tool: remember_fact + save_thought executed together
+        fake_ai_multi = {
+            "engine": "gemini",
+            "intent": "ai_plan",
+            "reply": "Запомнил и записал мысль.",
+            "tools": [
+                {"tool": "remember_fact", "fact": "тренировка в 19:00"},
+                {"tool": "save_thought", "text": "добавить аналитику скорости"},
+            ],
+            "actions": [],
+            "needs_confirmation": False,
+            "latency_ms": 150.0,
+        }
+        with mock.patch.object(skyjet_server, "ask_gemini", return_value=fake_ai_multi):
+            st_m, d_m = self._post_json("/api/shortcut", {"text": "У меня тренировка вечером и пришла идея", "sessionId": "t-v4"})
+        self.assertEqual(st_m, 200)
+        self.assertIn("remember_fact", d_m["executed_tools"])
+        self.assertIn("save_thought", d_m["executed_tools"])
+
+        # Q&A Cache hit: 1st call hits Gemini, 2nd call returns instantly from cache!
+        fake_ai_qa = {
+            "engine": "gemini",
+            "intent": "ai_plan",
+            "reply": "Скорость света около 300 тысяч километров в секунду.",
+            "tools": [],
+            "actions": [],
+            "needs_confirmation": False,
+            "latency_ms": 300.0,
+        }
+        with mock.patch.object(skyjet_server, "ask_gemini", return_value=fake_ai_qa) as m_qa:
+            st_q1, d_q1 = self._post_json("/api/shortcut", {"text": "Какая скорость света?", "sessionId": "t-v4"})
+            st_q2, d_q2 = self._post_json("/api/shortcut", {"text": "Какая скорость света?", "sessionId": "t-v4"})
+            self.assertEqual(st_q1, 200)
+            self.assertEqual(st_q2, 200)
+            self.assertEqual(d_q1["engine"], "gemini")
+            self.assertEqual(d_q2["engine"], "cache")
+            self.assertEqual(m_qa.call_count, 1)
+
+        # Brain stats telemetry endpoint
+        st_b, b_raw, _ = self._get("/api/brain/stats")
+        self.assertEqual(st_b, 200)
+        stats = json.loads(b_raw.decode("utf-8"))
+        self.assertGreater(stats["total_requests"], 5)
+        self.assertGreaterEqual(stats["cache_hits"], 1)
+        self.assertGreaterEqual(stats["pattern_hits"], 1)
+        self.assertTrue(any(p["prefix"] == "передай" for p in stats["compiled_patterns"]))
+
+    def test_v4_shortcut_plist_structure(self) -> None:
+        plist = build_shortcut_plist()
+        actions = plist["WFWorkflowActions"]
+        ids = [a["WFWorkflowActionIdentifier"] for a in actions]
+        self.assertEqual(ids[0], "is.workflow.actions.dismisssiri")
+        self.assertIn("is.workflow.actions.dictatetext", ids)
+        self.assertIn("is.workflow.actions.timer.start", ids)
+        self.assertIn("com.apple.mobilenotes.SharingExtension", ids)
+        self.assertNotIn("is.workflow.actions.ask", ids)
+        # Verify sessionId is sent to /api/shortcut
+        dl = next(a for a in actions if a["WFWorkflowActionIdentifier"] == "is.workflow.actions.downloadurl")
+        items = dl["WFWorkflowActionParameters"]["WFJSONValues"]["Value"]["WFDictionaryFieldValueItems"]
+        keys = [it["WFKey"]["Value"]["string"] for it in items]
+        self.assertIn("text", keys)
+        self.assertIn("sessionId", keys)
+
+
+class TestBrainMemoryUnit(unittest.TestCase):
+    def test_pattern_compiler_isolated(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            bm = BrainMemory(state_path=Path(td) / "b.json")
+            r1 = bm.learn_pattern("черкани маме привет", "send_whatsapp")
+            self.assertFalse(r1["compiled"])
+            r2 = bm.learn_pattern("черкани папе пока", "send_whatsapp")
+            self.assertTrue(r2["compiled"])
+            m = bm.match_compiled_pattern("черкани брату выхожу")
+            self.assertIsNotNone(m)
+            self.assertEqual(m["tool"], "send_whatsapp")
+            self.assertEqual(m["targets"], ["брату"])
+            self.assertEqual(m["message"], "выхожу")
 
 
 if __name__ == "__main__":

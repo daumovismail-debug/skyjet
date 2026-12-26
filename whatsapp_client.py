@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -12,7 +13,30 @@ from typing import Any, Dict, List, Optional, Tuple
 
 
 _CONTACTS_CACHE: Dict[str, Any] = {"ts": 0.0, "items": []}
-CACHE_TTL_SECONDS = 120.0
+CACHE_TTL_SECONDS = 180.0
+_WARMER_STARTED = False
+
+
+def start_contacts_warmer() -> None:
+    """Keep the WhatsApp contacts cache warm in background so sends have 0ms lookup overhead."""
+    global _WARMER_STARTED
+    if _WARMER_STARTED or not is_green_api_configured():
+        return
+    _WARMER_STARTED = True
+
+    def _loop() -> None:
+        while True:
+            try:
+                fetch_whatsapp_contacts(force=True, timeout=10)
+            except Exception:
+                pass
+            time.sleep(160)
+
+    threading.Thread(target=_loop, daemon=True).start()
+
+
+def get_cached_contacts_count() -> int:
+    return len(_CONTACTS_CACHE["items"])
 
 
 def _cfg() -> Tuple[str, str, str]:
@@ -199,6 +223,77 @@ def send_whatsapp_message(chat_id: str, message: str, timeout: int = 10) -> Dict
             "error": str(exc),
             "latency_ms": round((time.perf_counter() - start) * 1000, 2),
         }
+
+
+def _contact_lookup_map(contacts: Optional[List[Dict[str, Any]]] = None) -> Dict[str, str]:
+    items = contacts if contacts is not None else fetch_whatsapp_contacts()
+    mapping: Dict[str, str] = {}
+    for c in items:
+        cid = str(c.get("id") or "")
+        label = str(c.get("contactName") or c.get("name") or "").strip()
+        if cid and label:
+            mapping[cid] = label
+    return mapping
+
+
+def get_chat_history(chat_id: str, count: int = 6, timeout: int = 8) -> List[Dict[str, Any]]:
+    """Fetch recent messages from a specific WhatsApp chat via Green-API."""
+    if not is_green_api_configured() or not chat_id:
+        return []
+    api_url, id_instance, token = _cfg()
+    url = f"{api_url}/waInstance{id_instance}/getChatHistory/{token}"
+    payload = json.dumps({"chatId": chat_id, "count": max(1, min(15, count))}).encode("utf-8")
+    req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"}, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            items = json.loads(resp.read().decode("utf-8"))
+        if not isinstance(items, list):
+            return []
+        cleaned: List[Dict[str, Any]] = []
+        for m in items:
+            txt = str(m.get("textMessage") or m.get("extendedTextMessage", {}).get("text") or m.get("caption") or "").strip()
+            if not txt:
+                continue
+            cleaned.append(
+                {
+                    "type": m.get("type", ""),
+                    "text": txt[:240],
+                    "timestamp": int(m.get("timestamp") or 0),
+                    "sender": str(m.get("senderName") or ""),
+                }
+            )
+        return cleaned
+    except Exception:
+        return []
+
+
+def get_recent_incoming(minutes: int = 1440, limit: int = 6, timeout: int = 8) -> List[Dict[str, Any]]:
+    """Fetch recent incoming WhatsApp messages across all chats via Green-API."""
+    if not is_green_api_configured():
+        return []
+    api_url, id_instance, token = _cfg()
+    url = f"{api_url}/waInstance{id_instance}/lastIncomingMessages/{token}?minutes={minutes}"
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as resp:
+            items = json.loads(resp.read().decode("utf-8"))
+        if not isinstance(items, list):
+            return []
+        names = _contact_lookup_map()
+        out: List[Dict[str, Any]] = []
+        for m in items:
+            cid = str(m.get("chatId") or "")
+            if not cid.endswith("@c.us"):
+                continue
+            txt = str(m.get("textMessage") or m.get("extendedTextMessage", {}).get("text") or m.get("caption") or "").strip()
+            if not txt:
+                continue
+            sender = names.get(cid) or str(m.get("senderName") or cid.split("@", 1)[0])
+            out.append({"sender": sender, "chatId": cid, "text": txt[:220], "timestamp": int(m.get("timestamp") or 0)})
+            if len(out) >= limit:
+                break
+        return out
+    except Exception:
+        return []
 
 
 def get_whatsapp_status(timeout: int = 6) -> Dict[str, Any]:

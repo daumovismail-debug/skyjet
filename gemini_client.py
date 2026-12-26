@@ -1,4 +1,4 @@
-"""SkyJet Gemini Flash client using only Python standard library."""
+"""SkyJet v4.0 Gemini Flash Universal Tool Brain + Parallel Live Web/Weather/Currency/YouTube."""
 
 from __future__ import annotations
 
@@ -10,37 +10,172 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any, Dict, List, Optional
 
 
 DEFAULT_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
 
-SYSTEM_PROMPT = """Ты — SkyJet, сверхбыстрый голосовой ассистент для управления iPhone (и в будущем Mac).
-Отвечай кратко, по делу, на русском языке (1-2 коротких предложения), чтобы ответ быстро проговаривался голосом.
+SYSTEM_PROMPT = """Ты — SkyJet v4.0, сверхбыстрый самообучающийся голосовой ассистент реального времени для iPhone (и Mac).
+Отвечай живо, точно и коротко на русском языке (1-3 предложения), чтобы ответ удобно звучал голосом.
 
-Всегда возвращай строго JSON-объект со структурой:
+Всегда возвращай строго JSON:
 {
-  "reply": "Короткий голосовой ответ пользователю",
+  "reply": "Короткий естественный ответ голосом",
   "needs_confirmation": false,
-  "actions": [
-    {"type": "open_url", "url": "https://...", "label": "Открыть ..."},
-    {"type": "run_shortcut", "name": "SkyJet Reminder", "url": "shortcuts://run-shortcut?name=SkyJet%20Reminder&input=text&text=...", "label": "Напоминание"},
-    {"type": "save_note", "text": "Текст заметки", "label": "Сохранить заметку"},
-    {"type": "start_timer", "seconds": 300, "label": "Таймер 5 мин"},
-    {"type": "copy_clipboard", "text": "Текст", "label": "Скопировать"}
-  ]
+  "tools": [
+    {"tool": "send_whatsapp", "targets": ["Мама"], "message": "Текст сообщения"},
+    {"tool": "read_whatsapp", "target": "Мама"},
+    {"tool": "play_youtube", "query": "название видео или подкаста"},
+    {"tool": "remember_fact", "fact": "короткий факт о пользователе"},
+    {"tool": "save_thought", "text": "мысль или инсайт пользователя"},
+    {"tool": "ios_action", "action": "set_volume|set_brightness|flashlight|timer|reminder|note|open_app|open_url", "value": 50, "message": "", "url": ""}
+  ],
+  "actions": []
 }
 
 Правила:
-- Если пользователь просит «загугли ...», «найди ...», «посмотри ...» или задаёт любой вопрос — СРАЗУ прочитай приложенные результаты из интернета (если есть) и дай чёткий, живой, короткий ответ голосом в "reply" (1-3 предложения), чтобы пользователю НЕ пришлось самому читать браузер. Ссылку в Google добавляй только с "optional": true.
-- Если пользователь просит открыть приложение и написать кому-то — используй контакты из контекста, если они указаны, и верни действие open_url (https://wa.me/... или https://t.me/... или whatsapp://send?text=...).
-- Если действие не требуется (просто вопрос), верни "actions": [].
-- Используй iOS URL-схемы (tg://, whatsapp://, youtube://, maps://?q=..., shortcuts://run-shortcut?name=...) когда пользователь просит открыть приложение или выполнить системное действие на iPhone.
+1. Если пользователь просит написать/отправить/поздравить/передать кому-то в WhatsApp (даже в свободной форме или с «в WhatsApp» в конце) — верни в "tools": [{"tool": "send_whatsapp", "targets": [...], "message": "..."}]. Сам красиво сформулируй текст, если пользователь попросил «поздравь...» или «придумай и напиши...».
+2. Если просит узнать, что написали в WhatsApp — верни {"tool": "read_whatsapp", "target": "имя или пусто для всех входящих"}.
+3. Если просит найти и включить видео/подкаст/музыку на YouTube — верни {"tool": "play_youtube", "query": "..."}.
+4. Если пользователь делится важным фактом о себе, планами или просит запомнить — верни {"tool": "remember_fact", "fact": "..."}.
+5. Если пользователь диктует мысль, идею или инсайт — верни {"tool": "save_thought", "text": "..."}.
+6. Ты можешь возвращать СРАЗУ НЕСКОЛЬКО инструментов в массиве "tools", если в одной фразе несколько задач (например: написать маме + поставить таймер + ответить на вопрос).
+7. Для вопросов (книги, советы, погода, курсы, новости, «что означает...», переводы, любые темы) используй приложенные живые данные и память пользователя, дай чёткий ответ сразу в "reply" и НЕ выкидывай пользователя в браузер (оставляй "tools": [] и "actions": []).
 """
 
+_CURRENCY_CACHE: Dict[str, Any] = {"ts": 0.0, "rates": {}}
 
-def fetch_live_web_context(query: str, timeout: int = 4) -> List[str]:
-    """Fetch live Russian snippets from Wikipedia RU + Google News RSS (free, no extra API key)."""
+
+def resolve_youtube_video(query: str, timeout: float = 3.5) -> Dict[str, str]:
+    """Find the top real YouTube videoId for instant playback instead of a search page."""
+    clean_q = (query or "").strip()
+    encoded = urllib.parse.quote(clean_q)
+    fallback_url = f"https://www.youtube.com/results?search_query={encoded}"
+    if not clean_q:
+        return {"video_id": "", "url": fallback_url, "title": ""}
+    try:
+        req = urllib.request.Request(
+            fallback_url,
+            headers={
+                "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36",
+                "Accept-Language": "ru-RU,ru;q=0.9,en;q=0.8",
+            },
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            html = resp.read(350_000).decode("utf-8", "ignore")
+        m = re.search(r'"videoRenderer":\{"videoId":"([a-zA-Z0-9_-]{11})"', html)
+        if not m:
+            m = re.search(r'"videoId":"([a-zA-Z0-9_-]{11})"', html)
+        if m:
+            vid = m.group(1)
+            return {
+                "video_id": vid,
+                "url": f"https://www.youtube.com/watch?v={vid}",
+                "title": clean_q,
+            }
+    except Exception:
+        pass
+    return {"video_id": "", "url": fallback_url, "title": clean_q}
+
+
+def _fetch_wiki_ru(clean_q: str, timeout: float = 2.2) -> List[str]:
+    out: List[str] = []
+    try:
+        wiki_q = re.sub(
+            r"^(?:что\s+(?:это\s+)?означает|что\s+значит|что\s+такое|кто\s+такой|расскажи\s+про)\s+(?:слово\s+)?",
+            "",
+            clean_q,
+            flags=re.IGNORECASE,
+        ).strip() or clean_q
+        url = "https://ru.wikipedia.org/w/api.php?" + urllib.parse.urlencode(
+            {"action": "query", "list": "search", "srsearch": wiki_q, "format": "json", "srlimit": 2, "utf8": 1}
+        )
+        req = urllib.request.Request(url, headers={"User-Agent": "SkyJetVoice/4.0"})
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            items = json.loads(r.read().decode("utf-8", "ignore")).get("query", {}).get("search", [])
+        for item in items:
+            txt = re.sub(r"<[^>]+>", "", str(item.get("snippet") or "")).strip()
+            if txt:
+                out.append(f"Wikipedia ({item.get('title')}): {txt}")
+    except Exception:
+        pass
+    return out
+
+
+def _fetch_gnews_ru(clean_q: str, timeout: float = 2.2) -> List[str]:
+    out: List[str] = []
+    try:
+        url = "https://news.google.com/rss/search?" + urllib.parse.urlencode(
+            {"q": clean_q, "hl": "ru", "gl": "RU", "ceid": "RU:ru"}
+        )
+        req = urllib.request.Request(url, headers={"User-Agent": "SkyJetVoice/4.0"})
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            root = ET.fromstring(r.read())
+        for el in root.findall(".//item/title")[:3]:
+            if el.text:
+                out.append(f"Новости: {el.text.strip()}")
+    except Exception:
+        pass
+    return out
+
+
+def _fetch_weather(query: str, facts: Optional[List[str]] = None, timeout: float = 2.2) -> List[str]:
+    m = re.search(r"погод\w*\s+(?:в|во)\s+([а-яёa-z\-]{3,24})", query, flags=re.IGNORECASE)
+    city = m.group(1) if m else ""
+    if not city and facts:
+        for f in facts:
+            fm = re.search(r"(?:живу\s+в|город\s+|из\s+)([а-яёa-z\-]{3,24})", f, flags=re.IGNORECASE)
+            if fm:
+                city = fm.group(1)
+                break
+    city = city or "Aktobe"
+    # Strip Russian prepositional ending ("Актобе" stays "Актобе", "Алматы" stays, "Москве" -> "Москва")
+    city_map = {"москве": "Moscow", "алматы": "Almaty", "астане": "Astana", "актобе": "Aktobe", "шымкенте": "Shymkent"}
+    city_q = city_map.get(city.lower(), city)
+    try:
+        url = f"https://wttr.in/{urllib.parse.quote(city_q)}?format=j1&lang=ru"
+        req = urllib.request.Request(url, headers={"User-Agent": "SkyJetVoice/4.0"})
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            data = json.loads(r.read().decode("utf-8", "ignore"))
+        cur = (data.get("current_condition") or [{}])[0]
+        temp = cur.get("temp_C")
+        feels = cur.get("FeelsLikeC")
+        wind = cur.get("windspeedKmph")
+        desc_list = cur.get("lang_ru") or cur.get("weatherDesc") or [{}]
+        desc = desc_list[0].get("value", "") if isinstance(desc_list, list) and desc_list else ""
+        if temp is not None:
+            return [f"Погода ({city_q}): {temp}°C, ощущается как {feels}°C, {desc}, ветер {wind} км/ч"]
+    except Exception:
+        pass
+    return []
+
+
+def _fetch_currency_rates(timeout: float = 2.2) -> List[str]:
+    now = time.time()
+    rates = _CURRENCY_CACHE.get("rates") or {}
+    if not rates or (now - float(_CURRENCY_CACHE.get("ts", 0))) > 1800:
+        try:
+            req = urllib.request.Request("https://open.er-api.com/v6/latest/USD", headers={"User-Agent": "SkyJetVoice/4.0"})
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                body = json.loads(r.read().decode("utf-8", "ignore"))
+            if body.get("result") == "success" and isinstance(body.get("rates"), dict):
+                rates = body["rates"]
+                _CURRENCY_CACHE["ts"] = now
+                _CURRENCY_CACHE["rates"] = rates
+        except Exception:
+            pass
+    if rates and "KZT" in rates and "RUB" in rates and "EUR" in rates:
+        usd_kzt = round(float(rates["KZT"]), 2)
+        usd_rub = round(float(rates["RUB"]), 2)
+        eur_kzt = round(float(rates["KZT"]) / float(rates["EUR"]), 2)
+        rub_kzt = round(float(rates["KZT"]) / float(rates["RUB"]), 2)
+        return [f"Курсы сейчас: 1 USD = {usd_kzt} KZT ({usd_rub} RUB), 1 EUR = {eur_kzt} KZT, 1 RUB = {rub_kzt} KZT"]
+    return []
+
+
+def fetch_live_web_context(query: str, facts: Optional[List[str]] = None, timeout: float = 2.4) -> List[str]:
+    """Fetch live weather, currency, Wikipedia, and Google News IN PARALLEL (< 2.4s cap)."""
     clean_q = re.sub(
         r"^(?:открой\s+)?(?:загугли|погугли|найди|поищи|посмотри|узнай|гугл)\s+"
         r"(?:в\s+гугле\s+|в\s+интернете\s+|в\s+браузере\s+)?",
@@ -51,38 +186,31 @@ def fetch_live_web_context(query: str, timeout: int = 4) -> List[str]:
     if not clean_q:
         return []
 
+    low = query.lower()
+    tasks = []
+    if re.search(r"погод|температур|дожд|снег|холодно|тепло", low):
+        tasks.append(lambda: _fetch_weather(query, facts=facts, timeout=timeout))
+    if re.search(r"курс|доллар|евро|тенге|рубл|валют|usd|eur|kzt|rub", low):
+        tasks.append(lambda: _fetch_currency_rates(timeout=timeout))
+    if re.search(r"загугли|погугли|найди|поищи|посмотри|узнай|означает|значит|что такое|кто такой|новост|сегодня|году|книг", low):
+        tasks.append(lambda: _fetch_wiki_ru(clean_q, timeout=timeout))
+        tasks.append(lambda: _fetch_gnews_ru(clean_q, timeout=timeout))
+
+    if not tasks:
+        return []
+
     snippets: List[str] = []
-    # 1. Wikipedia RU search (great for definitions, concepts, people, places)
-    try:
-        wiki_q = re.sub(r"^(?:что\s+(?:это\s+)?означает|что\s+значит|что\s+такое|кто\s+такой)\s+(?:слово\s+)?", "", clean_q, flags=re.IGNORECASE).strip() or clean_q
-        url = "https://ru.wikipedia.org/w/api.php?" + urllib.parse.urlencode(
-            {"action": "query", "list": "search", "srsearch": wiki_q, "format": "json", "srlimit": 2, "utf8": 1}
-        )
-        req = urllib.request.Request(url, headers={"User-Agent": "SkyJetVoice/2.2"})
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            items = json.loads(r.read().decode("utf-8", "ignore")).get("query", {}).get("search", [])
-        for item in items:
-            txt = re.sub(r"<[^>]+>", "", str(item.get("snippet") or "")).strip()
-            if txt:
-                snippets.append(f"Wikipedia ({item.get('title')}): {txt}")
-    except Exception:
-        pass
-
-    # 2. Google News RU RSS (great for fresh events, rates, news, current info)
-    try:
-        url = "https://news.google.com/rss/search?" + urllib.parse.urlencode(
-            {"q": clean_q, "hl": "ru", "gl": "RU", "ceid": "RU:ru"}
-        )
-        req = urllib.request.Request(url, headers={"User-Agent": "SkyJetVoice/2.2"})
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            root = ET.fromstring(r.read())
-        for el in root.findall(".//item/title")[:3]:
-            if el.text:
-                snippets.append(f"Новости: {el.text.strip()}")
-    except Exception:
-        pass
-
-    return snippets[:5]
+    with ThreadPoolExecutor(max_workers=len(tasks)) as pool:
+        futs = [pool.submit(fn) for fn in tasks]
+        try:
+            for fut in as_completed(futs, timeout=timeout + 0.3):
+                try:
+                    snippets.extend(fut.result() or [])
+                except Exception:
+                    pass
+        except Exception:
+            pass
+    return snippets[:6]
 
 
 def parse_gemini_json(raw_text: str) -> Dict[str, Any]:
@@ -95,6 +223,7 @@ def parse_gemini_json(raw_text: str) -> Dict[str, Any]:
     data = json.loads(cleaned)
     return {
         "reply": str(data.get("reply") or "Готово."),
+        "tools": data.get("tools") if isinstance(data.get("tools"), list) else [],
         "actions": data.get("actions") if isinstance(data.get("actions"), list) else [],
         "needs_confirmation": bool(data.get("needs_confirmation", False)),
     }
@@ -104,7 +233,7 @@ TRANSCRIBE_PROMPT = (
     "Ты — точный распознаватель русской и английской речи для голосового ассистента SkyJet. "
     "Расшифруй ТОЛЬКО то, что произнёс человек в аудио. "
     "Если в аудио тишина, шум или нет речи — верни пустую строку. "
-    "Учитывай частые слова пользователя: Старт SkyJet, Комета, WhatsApp, Telegram, YouTube, браузер. "
+    "Учитывай частые слова пользователя: Старт SkyJet, Комета, WhatsApp, Telegram, YouTube, браузер, мысль, инсайт. "
     "Верни строго JSON: {\"transcript\": \"...\"}"
 )
 
@@ -127,7 +256,6 @@ def transcribe_audio_gemini(
             "latency_ms": round((time.perf_counter() - start) * 1000, 2),
         }
 
-    # Normalize mime type (strip codecs like 'audio/webm;codecs=opus' -> 'audio/webm')
     clean_mime = (mime_type or "audio/mp4").split(";", 1)[0].strip().lower()
     if clean_mime not in ("audio/mp4", "audio/m4a", "audio/webm", "audio/ogg", "audio/wav", "audio/mpeg", "audio/aac"):
         clean_mime = "audio/mp4"
@@ -199,13 +327,15 @@ def ask_gemini(
     api_key: Optional[str] = None,
     history: Optional[List[Dict[str, str]]] = None,
     contacts: Optional[List[Dict[str, Any]]] = None,
+    facts: Optional[List[str]] = None,
+    last_contact: str = "",
     image_b64: Optional[str] = None,
     image_mime: str = "image/jpeg",
     platform: str = "ios",
     model: str = DEFAULT_MODEL,
     timeout: int = 12,
 ) -> Dict[str, Any]:
-    """Call Gemini Flash REST API and return structured SkyJet command response."""
+    """Call Gemini Flash Lite with memory, dialog context, live parallel web context, and executable tools."""
     start = time.perf_counter()
     key = (api_key or os.environ.get("GEMINI_API_KEY") or "").strip()
     if not key:
@@ -214,9 +344,9 @@ def ask_gemini(
             "intent": "needs_api_key",
             "reply": (
                 "Для сложных запросов нужен бесплатный ключ Gemini. "
-                "Нажми на шестерёнку в правом верхнем углу и вставь ключ из Google AI Studio. "
-                "Быстрые команды (приложения, поиск, таймер, заметки) работают сразу без ключа."
+                "Нажми на шестерёнку в правом верхнем углу и вставь ключ из Google AI Studio."
             ),
+            "tools": [],
             "actions": [],
             "needs_confirmation": False,
             "latency_ms": round((time.perf_counter() - start) * 1000, 2),
@@ -230,37 +360,34 @@ def ask_gemini(
             msg = str(item.get("text") or "").strip()
             if msg:
                 contents.append({"role": role, "parts": [{"text": msg}]})
-    contact_hint = ""
-    if contacts:
-        summary = ", ".join(
-            f"{c.get('name')}: тел={c.get('phone') or '-'}, tg={c.get('telegram') or '-'}"
-            for c in contacts[:20]
-        )
-        contact_hint = f" [Контакты пользователя: {summary}]"
 
-    web_hint = ""
-    if re.search(
-        r"\b(?:загугли|погугли|найди|поищи|посмотри|узнай|означает|значит|что такое|новости|курс|погода|сегодня|кто такой)\b",
-        text,
-        flags=re.IGNORECASE,
-    ):
-        web_items = fetch_live_web_context(text)
-        if web_items:
-            web_hint = " [Свежие данные из интернета: " + " | ".join(web_items) + "]"
+    ctx_bits: List[str] = [f"Устройство: {platform}"]
+    if last_contact:
+        ctx_bits.append(f"Последний собеседник в диалоге: {last_contact}")
+    if facts:
+        ctx_bits.append("Память о пользователе: " + "; ".join(facts[:12]))
+    if contacts:
+        summary = ", ".join(f"{c.get('name')}" for c in contacts[:15] if c.get("name"))
+        if summary:
+            ctx_bits.append(f"Контакты: {summary}")
+
+    web_items = fetch_live_web_context(text, facts=facts)
+    if web_items:
+        ctx_bits.append("Живые данные из интернета: " + " | ".join(web_items))
 
     user_parts: List[Dict[str, Any]] = []
     if image_b64:
         clean_img_mime = (image_mime or "image/jpeg").split(";", 1)[0].strip().lower()
         user_parts.append({"inlineData": {"mimeType": clean_img_mime, "data": image_b64}})
-    user_parts.append({"text": f"[Устройство: {platform}]{contact_hint}{web_hint} {text}"})
+    user_parts.append({"text": f"[{' | '.join(ctx_bits)}] {text}"})
     contents.append({"role": "user", "parts": user_parts})
 
     payload = {
         "systemInstruction": {"parts": [{"text": SYSTEM_PROMPT}]},
         "contents": contents,
         "generationConfig": {
-            "temperature": 0.2,
-            "maxOutputTokens": 400,
+            "temperature": 0.25,
+            "maxOutputTokens": 320,
             "responseMimeType": "application/json",
         },
     }
@@ -283,11 +410,9 @@ def ask_gemini(
         parts = candidates[0]["content"]["parts"] if candidates else []
         raw_reply = "".join(p.get("text", "") for p in parts)
         parsed = parse_gemini_json(raw_reply)
-        # Keep informational Google links as optional buttons so SkyJet speaks the answer without kicking user out
         for act in parsed.get("actions", []):
             if isinstance(act, dict) and act.get("type") == "open_url":
-                url_str = str(act.get("url") or "").lower()
-                if "google.com/search" in url_str:
+                if "google.com/search" in str(act.get("url") or "").lower():
                     act["optional"] = True
         parsed["engine"] = "gemini"
         parsed["intent"] = "ai_plan"
@@ -300,8 +425,9 @@ def ask_gemini(
         return {
             "engine": "gemini_error",
             "intent": "error",
-            "reply": f"Ошибка Gemini API ({exc.code}). Проверь ключ в настройках.",
+            "reply": f"Ошибка Gemini API ({exc.code}). Попробуй ещё раз.",
             "error": detail,
+            "tools": [],
             "actions": [],
             "needs_confirmation": False,
             "latency_ms": round((time.perf_counter() - start) * 1000, 2),
@@ -311,8 +437,9 @@ def ask_gemini(
         return {
             "engine": "gemini_error",
             "intent": "error",
-            "reply": "Не удалось связаться с Gemini. Проверь интернет или попробуй быструю команду.",
+            "reply": "Не удалось связаться с Gemini. Проверь интернет.",
             "error": str(exc),
+            "tools": [],
             "actions": [],
             "needs_confirmation": False,
             "latency_ms": round((time.perf_counter() - start) * 1000, 2),

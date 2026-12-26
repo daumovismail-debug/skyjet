@@ -252,6 +252,31 @@ def _try_math(norm: str) -> Optional[Dict[str, Any]]:
     }
 
 
+def _strip_trailing_app(body_text: str) -> tuple[str, str]:
+    """Strip trailing 'в WhatsApp' / 'в ватсап' / 'в Telegram' from message body."""
+    m = re.search(
+        r"[,.\s]+(?:в\s+|по\s+|через\s+)?(ватсап\w*|whatsapp|телеграм\w*|тг|telegram|смс|sms)\s*[.!?]*$",
+        body_text,
+        flags=re.IGNORECASE,
+    )
+    if not m:
+        return body_text.strip(), ""
+    cleaned = body_text[: m.start()].strip(" ,.:;—-")
+    return (cleaned or body_text.strip()), m.group(1).lower()
+
+
+def _clean_spoken_body(raw_body: str) -> tuple[str, str]:
+    body, trailing_app = _strip_trailing_app(raw_body)
+    body = re.sub(r"\s+и\s+отправь$", "", body, flags=re.IGNORECASE).strip()
+    body = re.sub(
+        r"^(?:то\s+что\s+|чтобы\s+они\s+знали[,\s]+|чтобы\s+|что\s+)",
+        "",
+        body,
+        flags=re.IGNORECASE,
+    ).strip() or body
+    return body, trailing_app
+
+
 def _match_contact(target_word: str, contacts: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
     """Match Russian contact names across grammatical cases (мама -> маме/маму)."""
     t = _normalize(target_word)
@@ -305,6 +330,121 @@ def route_local_command(
             "needs_confirmation": False,
         }
 
+    # 2b. SkyJet v4.0 memory, thoughts («Мысли»), WhatsApp reading, context reply & speed report
+    if result is None and re.search(
+        r"(?:мои\s+привычки|что\s+на\s+автомате|какие\s+автоматы|статистика|чему\s+ты\s+научился|как\s+ты\s+стал\s+быстрее)",
+        norm,
+    ):
+        result = {
+            "engine": "local",
+            "intent": "habits_report",
+            "reply": "",
+            "actions": [],
+            "needs_confirmation": False,
+        }
+
+    if result is None:
+        thought_m = re.search(
+            r"^(?:мысль|инсайт|идея|запиши\s+мысль|новая\s+мысль)[,:\s—-]+(.+)",
+            text,
+            flags=re.IGNORECASE,
+        )
+        if thought_m:
+            result = {
+                "engine": "local",
+                "intent": "save_thought",
+                "message": thought_m.group(1).strip(),
+                "reply": "",
+                "actions": [],
+                "needs_confirmation": False,
+            }
+        elif re.search(r"^(?:мои\s+мысли|покажи\s+мысли|какие\s+(?:у\s+меня\s+)?(?:были\s+)?мысли|мои\s+инсайты)", norm):
+            q_m = re.search(r"(?:про|о|об)\s+(.+)$", norm)
+            result = {
+                "engine": "local",
+                "intent": "recall_thoughts",
+                "message": q_m.group(1).strip() if q_m else "",
+                "reply": "",
+                "actions": [],
+                "needs_confirmation": False,
+            }
+
+    if result is None:
+        fact_m = re.search(r"^запомни[,:\s]+(?:что\s+)?(.+)", text, flags=re.IGNORECASE)
+        if fact_m and not re.search(
+            r"^\s*[а-яёa-z]{2,16}\s*[,:\s—-]+(?:\+?\d[\d\s\-()]{5,}|@[a-z0-9_]+)\s*$",
+            fact_m.group(1),
+            flags=re.IGNORECASE,
+        ):
+            result = {
+                "engine": "local",
+                "intent": "remember_fact",
+                "message": fact_m.group(1).strip(),
+                "reply": "",
+                "actions": [],
+                "needs_confirmation": False,
+            }
+        elif re.search(r"(?:что\s+ты\s+(?:обо\s+мне\s+)?помнишь|моя\s+память|какие\s+у\s+меня\s+планы)", norm):
+            result = {
+                "engine": "local",
+                "intent": "recall_facts",
+                "reply": "",
+                "actions": [],
+                "needs_confirmation": False,
+            }
+        else:
+            forget_m = re.search(r"^забудь\s+(?:про\s+|о\s+)?(.+)", norm)
+            if forget_m:
+                result = {
+                    "engine": "local",
+                    "intent": "forget_fact",
+                    "message": forget_m.group(1).strip(),
+                    "reply": "",
+                    "actions": [],
+                    "needs_confirmation": False,
+                }
+
+    if result is None:
+        read_wa_t = re.search(
+            r"(?:что\s+(?:мне\s+)?написал[аи]?\s+([а-яёa-z]{2,20})|прочитай\s+(?:последние\s+)?(?:сообщения\s+)?от\s+([а-яёa-z]{2,20}))",
+            norm,
+        )
+        if read_wa_t:
+            who = (read_wa_t.group(1) or read_wa_t.group(2) or "").strip()
+            result = {
+                "engine": "local",
+                "intent": "read_whatsapp",
+                "target": who,
+                "reply": "",
+                "actions": [],
+                "needs_confirmation": False,
+            }
+        elif re.search(
+            r"(?:новые\s+сообщения|что\s+нового\s+в\s+(?:ватсап\w*|whatsapp)|прочитай\s+(?:последние\s+)?сообщения|кто\s+(?:мне\s+)?написал)",
+            norm,
+        ):
+            result = {
+                "engine": "local",
+                "intent": "read_whatsapp",
+                "target": "",
+                "reply": "",
+                "actions": [],
+                "needs_confirmation": False,
+            }
+
+    if result is None:
+        reply_last = re.search(r"^ответь\s+(?:ей|ему|им|туда)[,:\s]+(.+)", text, flags=re.IGNORECASE)
+        if reply_last:
+            body, _ = _clean_spoken_body(reply_last.group(1).strip())
+            result = {
+                "engine": "local",
+                "intent": "reply_last_contact",
+                "message": body,
+                "reply": "",
+                "actions": [],
+                "needs_confirmation": False,
+            }
+
     # 3. Quick Timer (e.g., "таймер на 5 минут", "поставь таймер 30 секунд")
     if result is None:
         timer_match = re.search(
@@ -333,19 +473,26 @@ def route_local_command(
                 "needs_confirmation": False,
             }
 
-    # 4. YouTube search
+    # 4. YouTube direct play / search ("найди мне подкаст ... в ютубе и включи", "включи на ютубе ...")
     if result is None:
         yt_match = re.search(
-            r"(?:найди|поищи|включи|открой)\s+(?:на\s+|в\s+)?(?:ютуб\w*|youtube)\s+(.+)",
+            r"(?:найди(?:\s+мне)?|поищи|включи|открой)\s+"
+            r"(?:(?:на\s+|в\s+)?(?:ютуб\w*|youtube)\s+(.+)|"
+            r"(.+?)\s+(?:на\s+|в\s+)?(?:ютуб\w*|youtube)(?:\s+и\s+(?:включи|запусти)(?:\s+его|\s+её|\s+их)?)?)$",
             norm,
         )
         if yt_match:
-            query = yt_match.group(1).strip()
+            query = re.sub(
+                r"\s+и\s+(?:включи|запусти)(?:\s+его|\s+её|\s+их)?$",
+                "",
+                (yt_match.group(1) or yt_match.group(2) or "").strip(),
+            )
             encoded = urllib.parse.quote(query)
             result = {
                 "engine": "local",
                 "intent": "youtube_search",
-                "reply": f"Ищу на YouTube: {query}.",
+                "youtube_query": query,
+                "reply": f"Включаю на YouTube: {query}.",
                 "actions": [
                     {
                         "type": "open_url",
@@ -414,11 +561,11 @@ def route_local_command(
 
     # 7. Quick Note (saved locally + optional iOS Shortcut)
     if result is None:
-        note_match = re.search(r"^(?:запиши|создай заметку|заметка|запомни)\s+(.+)", norm)
+        note_match = re.search(r"^(?:запиши|создай заметку|заметка)\s+(.+)", norm)
         if note_match:
             # Preserve original casing from raw_text after the trigger phrase
             note_text = re.sub(
-                r"^(?:запиши|создай заметку|заметка|запомни)\s+",
+                r"^(?:запиши|создай заметку|заметка)\s+",
                 "",
                 text,
                 flags=re.IGNORECASE,
@@ -544,7 +691,7 @@ def route_local_command(
             r"^(?:(?:открой|зайди\s+в|перейди\s+в|запусти)\s+(?:(?P<pre_app>ватсап\w*|whatsapp|телеграм\w*|тг|telegram)[,\s]+)?(?:и[,\s]+)?)?"
             r"(?:напиши|отправь(?:\s+сообщение)?)[,:\s]+"
             r"(?:(?:в\s+)?(?P<app1>ватсап\w*|whatsapp|телеграм\w*|тг|telegram)[,:\s]+)?"
-            r"(?P<target>[а-яёa-z0-9_@-]{2,24}(?:\s*(?:,|и)\s*[а-яёa-z0-9_@-]{2,24})?)[,:\s]+"
+            r"(?P<target>[а-яёa-z0-9_@-]{2,24}(?:\s+и\s+(?!что\b|чтобы\b|я\b|мы\b|ты\b|вы\b|он\b|она\b|они\b|отправ\w*|напиш\w*|в\b|по\b|через\b)[а-яёa-z0-9_@-]{2,24})?)[,:\s]+"
             r"(?:(?:в\s+)?(?P<app2>ватсап\w*|whatsapp|телеграм\w*|тг|telegram)[,:\s]+)?"
             r"(?P<bodytext>.+)",
             text,
@@ -559,8 +706,14 @@ def route_local_command(
             ).lower()
             target_raw = msg_match.group("target").strip(" ,.:;!?")
             targets = [t.strip(" ,.:;!?") for t in re.split(r"\s*(?:,|(?:\s+и\s+))\s*", target_raw) if t.strip(" ,.:;!?")]
-            body_text = re.sub(r"\s+и\s+отправь$", "", msg_match.group("bodytext").strip(), flags=re.IGNORECASE)
-            body_text = re.sub(r"^(?:чтобы\s+они\s+знали[,\s]+|чтобы\s+|что\s+)", "", body_text, flags=re.IGNORECASE).strip() or msg_match.group("bodytext").strip()
+            body_text, trailing_app = _clean_spoken_body(msg_match.group("bodytext").strip())
+            app_raw = (
+                msg_match.group("app1")
+                or msg_match.group("app2")
+                or msg_match.group("pre_app")
+                or trailing_app
+                or "whatsapp"
+            ).lower()
             primary_target = targets[0] if targets else target_raw
             contact = _match_contact(primary_target, contacts or [])
             is_tg = any(k in app_raw for k in ("телеграм", "тг", "telegram"))
@@ -779,11 +932,62 @@ def route_ios_shortcut_action(
     if norm in ("стоп", "хватит", "отбой", "выход", "закончили", "пока", "stop"):
         return _flat("stop", "Выключаюсь.", continue_loop=False)
 
-    # 1b. Self-learning stats & repeat
-    if re.search(r"(?:мои\s+привычки|что\s+на\s+автомате|какие\s+автоматы|статистика|чему\s+ты\s+научился)", norm):
+    # 1b. Self-learning stats, personal memory, «Мысли», WhatsApp reading & context reply
+    if re.search(r"(?:мои\s+привычки|что\s+на\s+автомате|какие\s+автоматы|статистика|чему\s+ты\s+научился|как\s+ты\s+стал\s+быстрее)", norm):
         return _flat("habits_report", "")
     if norm in ("повтори", "еще раз", "ещё раз", "repeat"):
         return _flat("repeat_last", "")
+
+    # «Мысли» / Insights stream
+    thought_m = re.search(r"^(?:мысль|инсайт|идея|запиши\s+мысль|новая\s+мысль)[,:\s—-]+(.+)", text, flags=re.IGNORECASE)
+    if thought_m:
+        return _flat("save_thought", "", message=thought_m.group(1).strip())
+    if re.search(r"^(?:мои\s+мысли|покажи\s+мысли|какие\s+(?:у\s+меня\s+)?(?:были\s+)?мысли|мои\s+инсайты)", norm):
+        q_m = re.search(r"(?:про|о|об)\s+(.+)$", norm)
+        return _flat("recall_thoughts", "", message=(q_m.group(1).strip() if q_m else ""))
+
+    # Personal memory facts ("Запомни, что я живу в Актобе", "Что ты обо мне помнишь?", "Забудь про ...")
+    fact_m = re.search(r"^запомни[,:\s]+(?:что\s+)?(.+)", text, flags=re.IGNORECASE)
+    if fact_m and not re.search(r"^\s*[а-яёa-z]{2,16}\s*[,:\s—-]+(?:\+?\d[\d\s\-()]{5,}|@[a-z0-9_]+)\s*$", fact_m.group(1), flags=re.IGNORECASE):
+        return _flat("remember_fact", "", message=fact_m.group(1).strip())
+    if re.search(r"(?:что\s+ты\s+(?:обо\s+мне\s+)?помнишь|моя\s+память|какие\s+у\s+меня\s+планы)", norm):
+        return _flat("recall_facts", "")
+    forget_m = re.search(r"^забудь\s+(?:про\s+|о\s+)?(.+)", norm)
+    if forget_m:
+        return _flat("forget_fact", "", message=forget_m.group(1).strip())
+
+    # Read WhatsApp messages ("Что написала мама?", "Новые сообщения в WhatsApp", "Прочитай последние сообщения")
+    read_wa_target = re.search(
+        r"(?:что\s+(?:мне\s+)?написал[аи]?\s+([а-яёa-z]{2,20})|прочитай\s+(?:последние\s+)?(?:сообщения\s+)?от\s+([а-яёa-z]{2,20}))",
+        norm,
+    )
+    if read_wa_target:
+        who = (read_wa_target.group(1) or read_wa_target.group(2) or "").strip()
+        return _flat("read_whatsapp", "", target=who)
+    if re.search(r"(?:новые\s+сообщения|что\s+нового\s+в\s+(?:ватсап\w*|whatsapp)|прочитай\s+(?:последние\s+)?сообщения|кто\s+(?:мне\s+)?написал)", norm):
+        return _flat("read_whatsapp", "", target="")
+
+    # Reply to last discussed contact ("Ответь ей: скоро буду", "Ответь ему хорошо")
+    reply_last = re.search(r"^ответь\s+(?:ей|ему|им|туда)[,:\s]+(.+)", text, flags=re.IGNORECASE)
+    if reply_last:
+        body, _ = _clean_spoken_body(reply_last.group(1).strip())
+        return _flat("reply_last_contact", "", message=body)
+
+    # Direct YouTube play ("Найди мне подкаст ... в ютубе и включи", "Включи на ютубе ...")
+    yt_sc = re.search(
+        r"(?:найди(?:\s+мне)?|поищи|включи|открой)\s+"
+        r"(?:(?:на\s+|в\s+)?(?:ютуб\w*|youtube)\s+(.+)|"
+        r"(.+?)\s+(?:на\s+|в\s+)?(?:ютуб\w*|youtube)(?:\s+и\s+(?:включи|запусти)(?:\s+его|\s+её|\s+их)?)?)$",
+        norm,
+    )
+    if yt_sc:
+        q = re.sub(
+            r"\s+и\s+(?:включи|запусти)(?:\s+его|\s+её|\s+их)?$",
+            "",
+            (yt_sc.group(1) or yt_sc.group(2) or "").strip(),
+        )
+        if q:
+            return _flat("play_youtube", f"Включаю на YouTube: {q}.", message=q, app="YouTube")
 
     # 2. Volume control ("громкость 50", "сделай тише", "сделай громче", "выключи звук")
     vol_num = re.search(r"(?:громкост\w*|звук)\s*(?:на)?\s*(\d{1,3})", norm)
@@ -841,7 +1045,7 @@ def route_ios_shortcut_action(
         r"^(?:(?:открой|зайди\s+в|перейди\s+в|запусти)\s+(?:(?P<pre_app>ватсап\w*|whatsapp|смс|sms|сообщения|телеграм\w*|тг|telegram)[,\s]+)?(?:и[,\s]+)?)?"
         r"(?:напиши|отправь(?:\s+сообщение)?)[,:\s]+"
         r"(?:(?:в\s+|по\s+)?(?P<app1>ватсап\w*|whatsapp|смс|sms|телеграм\w*|тг|telegram)[,:\s]+)?"
-        r"(?P<target>[а-яёa-z0-9_@-]{2,24}(?:\s*(?:,|и)\s*[а-яёa-z0-9_@-]{2,24})?)[,:\s]+"
+        r"(?P<target>[а-яёa-z0-9_@-]{2,24}(?:\s+и\s+(?!что\b|чтобы\b|я\b|мы\b|ты\b|вы\b|он\b|она\b|они\b|отправ\w*|напиш\w*|в\b|по\b|через\b)[а-яёa-z0-9_@-]{2,24})?)[,:\s]+"
         r"(?:(?:в\s+|по\s+)?(?P<app2>ватсап\w*|whatsapp|смс|sms|телеграм\w*|тг|telegram)[,:\s]+)?"
         r"(?P<bodytext>.+)",
         text,
@@ -851,7 +1055,14 @@ def route_ios_shortcut_action(
         app_raw = (msg_match.group("app1") or msg_match.group("app2") or msg_match.group("pre_app") or "whatsapp").lower()
         target_raw = msg_match.group("target").strip(" ,.:;!?")
         targets = [t.strip(" ,.:;!?") for t in re.split(r"\s*(?:,|(?:\s+и\s+))\s*", target_raw) if t.strip(" ,.:;!?")]
-        body_text = re.sub(r"\s+и\s+отправь$", "", msg_match.group("bodytext").strip(), flags=re.IGNORECASE)
+        body_text, trailing_app = _clean_spoken_body(msg_match.group("bodytext").strip())
+        app_raw = (
+            msg_match.group("app1")
+            or msg_match.group("app2")
+            or msg_match.group("pre_app")
+            or trailing_app
+            or "whatsapp"
+        ).lower()
         primary_target = targets[0] if targets else target_raw
         contact = _match_contact(primary_target, contacts or [])
         recipient = contact["name"] if contact else primary_target
