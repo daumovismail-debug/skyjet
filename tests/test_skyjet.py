@@ -598,6 +598,49 @@ class TestBrainMemoryUnit(unittest.TestCase):
             self.assertEqual(m["tool"], "send_whatsapp")
             self.assertEqual(m["targets"], ["брату"])
             self.assertEqual(m["message"], "выхожу")
+            # Conversational stopwords like "можешь" must NEVER compile into a single tool!
+            for _ in range(3):
+                r_sw = bm.learn_pattern("можешь найти канал на ютубе", "play_youtube")
+                self.assertFalse(r_sw["compiled"])
+            self.assertIsNone(bm.match_compiled_pattern("можешь посмотреть в Instagram"))
+
+    def test_empty_open_app_stays_in_speak_mode(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            srv = create_server(
+                host="127.0.0.1",
+                port=0,
+                macros_path=Path(td) / "m.json",
+                habits_path=Path(td) / "h.json",
+                contacts_path=Path(td) / "c.json",
+                brain_path=Path(td) / "b.json",
+            )
+            port = srv.server_address[1]
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            try:
+                fake_empty_app = {
+                    "engine": "gemini",
+                    "intent": "ai_plan",
+                    "reply": "Чтобы добавить музыку в Instagram, зайди в настройки профиля.",
+                    "tools": [{"tool": "ios_action", "action": "open_app", "url": ""}],
+                    "actions": [],
+                    "needs_confirmation": False,
+                    "latency_ms": 100.0,
+                }
+                with mock.patch.object(skyjet_server, "ask_gemini", return_value=fake_empty_app):
+                    req = urllib.request.Request(
+                        f"http://127.0.0.1:{port}/api/shortcut",
+                        data=json.dumps({"text": "Спроси у Gemini как добавить музыку"}).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req, timeout=5) as resp:
+                        data = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(data["action"], "speak")
+                self.assertIn("музыку", data["reply"])
+            finally:
+                srv.shutdown()
+                srv.server_close()
 
 
 if __name__ == "__main__":

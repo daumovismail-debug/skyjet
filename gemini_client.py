@@ -38,11 +38,13 @@ SYSTEM_PROMPT = """Ты — SkyJet v4.0, сверхбыстрый самообу
 Правила:
 1. Если пользователь просит написать/отправить/поздравить/передать кому-то в WhatsApp (даже в свободной форме или с «в WhatsApp» в конце) — верни в "tools": [{"tool": "send_whatsapp", "targets": [...], "message": "..."}]. Сам красиво сформулируй текст, если пользователь попросил «поздравь...» или «придумай и напиши...».
 2. Если просит узнать, что написали в WhatsApp — верни {"tool": "read_whatsapp", "target": "имя или пусто для всех входящих"}.
-3. Если просит найти и включить видео/подкаст/музыку на YouTube — верни {"tool": "play_youtube", "query": "..."}.
+3. Если просит именно ВКЛЮЧИТЬ или ПОСМОТРЕТЬ видео/подкаст/музыку на YouTube — верни {"tool": "play_youtube", "query": "..."}. Если же спрашивает информацию о канале (например, сколько подписчиков) — ответь голосом в "reply" на основе живых данных и НЕ открывай видео.
 4. Если пользователь делится важным фактом о себе, планами или просит запомнить — верни {"tool": "remember_fact", "fact": "..."}.
 5. Если пользователь диктует мысль, идею или инсайт — верни {"tool": "save_thought", "text": "..."}.
-6. Ты можешь возвращать СРАЗУ НЕСКОЛЬКО инструментов в массиве "tools", если в одной фразе несколько задач (например: написать маме + поставить таймер + ответить на вопрос).
-7. Для вопросов (книги, советы, погода, курсы, новости, «что означает...», переводы, любые темы) используй приложенные живые данные и память пользователя, дай чёткий ответ сразу в "reply" и НЕ выкидывай пользователя в браузер (оставляй "tools": [] и "actions": []).
+6. Ты можешь возвращать СРАЗУ НЕСКОЛЬКО инструментов в массиве "tools", если в одной фразе несколько задач.
+7. Если пользователь просит «спроси у Gemini / ChatGPT как сделать ...» — отвечай на сам вопрос СРАЗУ в "reply" и оставляй "tools": []. НИКОГДА не возвращай "ios_action" с "open_app" и пустым "url".
+8. Если просит зайти внутрь чужого закрытого приложения на iPhone (например, посмотреть личный Instagram), честно и коротко скажи в "reply", что iOS не разрешает читать чужие приложения внутри iPhone, и НЕ возвращай "open_app".
+9. Для вопросов (книги, советы, погода, курсы, новости, «что означает...», инструкции, переводы, любые темы) используй приложенные живые данные и память пользователя, дай чёткий ответ сразу в "reply" и НЕ выкидывай пользователя в браузер (оставляй "tools": [] и "actions": []).
 """
 
 _CURRENCY_CACHE: Dict[str, Any] = {"ts": 0.0, "rates": {}}
@@ -183,8 +185,52 @@ def _fetch_currency_rates(timeout: float = 2.2) -> List[str]:
     return []
 
 
+def _fetch_youtube_channel_info(query: str, timeout: float = 3.0) -> List[str]:
+    """Fetch public YouTube channel title + subscriber count from YouTube search HTML."""
+    clean = re.sub(
+        r"(?:можешь|пожалуйста|открой|найди|посмотри|скажи|мне|сколько|у\s+него|у\s+неё|подписчик\w*|канал\w*|на\s+ютуб\w*|в\s+ютуб\w*|youtube)",
+        " ",
+        query,
+        flags=re.IGNORECASE,
+    )
+    clean = re.sub(r"\s+", " ", clean).strip(" ,.?!:-")
+    if not clean:
+        return []
+    try:
+        url = f"https://www.youtube.com/results?search_query={urllib.parse.quote(clean)}"
+        req = urllib.request.Request(
+            url,
+            headers={
+                "User-Agent": (
+                    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+                    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+                ),
+                "Accept-Language": "ru-RU,ru;q=0.9,en;q=0.8",
+                "Accept-Encoding": "gzip",
+                "Cookie": "SOCS=CAESEwgDEgk0ODE3Nzk3MjQaAmVuIAEaBgiA_LyaBg; CONSENT=YES+cb",
+            },
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read(3_500_000)
+            if (resp.headers.get("Content-Encoding") or "").lower() == "gzip":
+                raw = gzip.decompress(raw)
+        html = raw.decode("utf-8", "ignore")
+        m_ch = re.search(
+            r'"channelRenderer":\{.*?"title":\{"simpleText":"([^"]+)"\}.*?"videoCountText":\{"simpleText":"([^"]+)"\}',
+            html,
+        )
+        m_sub = re.search(r'"subscriberCountText":\{"(?:accessibility":\{[^}]+\},)?"simpleText":"([^"]+)"', html)
+        if m_ch:
+            return [f"YouTube канал «{m_ch.group(1)}»: {m_ch.group(2)}"]
+        if m_sub:
+            return [f"YouTube канал ({clean}): {m_sub.group(1)}"]
+    except Exception:
+        pass
+    return []
+
+
 def fetch_live_web_context(query: str, facts: Optional[List[str]] = None, timeout: float = 2.4) -> List[str]:
-    """Fetch live weather, currency, Wikipedia, and Google News IN PARALLEL (< 2.4s cap)."""
+    """Fetch live weather, currency, Wikipedia, YouTube channel info, and Google News IN PARALLEL."""
     clean_q = re.sub(
         r"^(?:открой\s+)?(?:загугли|погугли|найди|поищи|посмотри|узнай|гугл)\s+"
         r"(?:в\s+гугле\s+|в\s+интернете\s+|в\s+браузере\s+)?",
@@ -201,6 +247,8 @@ def fetch_live_web_context(query: str, facts: Optional[List[str]] = None, timeou
         tasks.append(lambda: _fetch_weather(query, facts=facts, timeout=timeout))
     if re.search(r"курс|доллар|евро|тенге|рубл|валют|usd|eur|kzt|rub", low):
         tasks.append(lambda: _fetch_currency_rates(timeout=timeout))
+    if re.search(r"канал|подписчик", low):
+        tasks.append(lambda: _fetch_youtube_channel_info(query, timeout=min(3.0, timeout + 0.6)))
     if re.search(r"загугли|погугли|найди|поищи|посмотри|узнай|означает|значит|что такое|кто такой|новост|сегодня|году|книг", low):
         tasks.append(lambda: _fetch_wiki_ru(clean_q, timeout=timeout))
         tasks.append(lambda: _fetch_gnews_ru(clean_q, timeout=timeout))

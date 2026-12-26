@@ -16,7 +16,7 @@ from urllib.parse import parse_qs, quote, unquote, urlparse
 
 from gemini_client import DEFAULT_MODEL, ask_gemini, resolve_youtube_video, transcribe_audio_gemini
 from memory_engine import BrainMemory, DEFAULT_STATE_FILE
-from router import check_voice_guard, route_ios_shortcut_action, route_local_command
+from router import APP_SCHEMES_IOS, check_voice_guard, route_ios_shortcut_action, route_local_command
 from whatsapp_client import (
     fetch_whatsapp_contacts,
     find_whatsapp_chat_id,
@@ -709,11 +709,20 @@ class SkyJetHandler(BaseHTTPRequestHandler):
             elif tname == "ios_action":
                 act = str(t.get("action") or "").strip().lower()
                 if act in ("set_volume", "set_brightness", "flashlight", "timer", "reminder", "note", "open_app", "open_url"):
-                    side_effect_ran = True
-                    executed_tools.append(f"ios_action:{act}")
                     val = int(t.get("value") or 0)
                     msg = str(t.get("message") or "").strip()
                     url = str(t.get("url") or "").strip()
+                    if act in ("open_app", "open_url") and not url:
+                        app_hint = str(t.get("app") or msg or "").strip().lower()
+                        for info in APP_SCHEMES_IOS.values():
+                            if app_hint and app_hint in (info["name"].lower(), *info["aliases"].split("|")):
+                                url = info["url"]
+                                break
+                        if not url:
+                            # Never return open_app/open_url with empty url — stay in speak mode!
+                            continue
+                    side_effect_ran = True
+                    executed_tools.append(f"ios_action:{act}")
                     shortcut_override.update(
                         {
                             "action": act,

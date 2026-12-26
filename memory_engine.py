@@ -22,6 +22,21 @@ _VOLATILE_QUERY_RE = re.compile(
 )
 
 
+_PATTERN_STOPWORDS = {
+    "открой", "напиши", "отправь", "запомни", "мысль", "можешь", "можно",
+    "пожалуйста", "скажи", "спроси", "посмотри", "проверь", "сделай", "давай",
+    "хочу", "нужно", "надо", "помоги", "подскажи", "зайди", "узнай", "найди",
+    "поищи", "включи", "запусти", "покажи", "расскажи", "объясни", "переведи",
+    "как", "что", "кто", "где", "когда", "почему", "сколько", "какой", "какая",
+    "какие", "есть", "будет", "привет", "слушай", "короче", "типа",
+}
+
+_OTHER_APP_RE = re.compile(
+    r"\b(?:instagram|инстаграм\w*|whatsapp|ватсап\w*|telegram|телеграм\w*|gemini|джемини|safari|сафари|tiktok|тикток)\b",
+    flags=re.IGNORECASE,
+)
+
+
 def _norm(text: str) -> str:
     cleaned = re.sub(r"[^\w\s:+.,/?@#%-]", " ", (text or "").lower(), flags=re.UNICODE)
     return re.sub(r"\s+", " ", cleaned).strip()
@@ -72,6 +87,11 @@ class BrainMemory:
                         loaded = True
                 except Exception:
                     pass
+            if loaded:
+                self._state["patterns"] = [
+                    p for p in self._state.get("patterns", [])
+                    if p.get("prefix") not in _PATTERN_STOPWORDS
+                ]
             if not loaded:
                 self._try_pull_gist_locked()
 
@@ -263,7 +283,7 @@ class BrainMemory:
         if not words or tool_name not in ("send_whatsapp", "read_whatsapp", "play_youtube", "save_thought"):
             return {"compiled": False, "count": 0}
         prefix = words[0]
-        if len(prefix) < 3 or prefix in ("открой", "напиши", "отправь", "запомни", "мысль"):
+        if len(prefix) < 4 or prefix in _PATTERN_STOPWORDS:
             return {"compiled": False, "count": 0}
 
         with self._lock:
@@ -289,6 +309,8 @@ class BrainMemory:
         if len(words) < 2:
             return None
         prefix = words[0]
+        if prefix in _PATTERN_STOPWORDS:
+            return None
         with self._lock:
             entry = next((p for p in self._state["patterns"] if p.get("compiled") and p.get("prefix") == prefix), None)
         if not entry:
@@ -303,7 +325,7 @@ class BrainMemory:
             if m:
                 body = re.sub(r"^(?:чтобы\s+|что\s+)", "", m.group(2).strip(), flags=re.IGNORECASE).strip() or m.group(2).strip()
                 return {"tool": "send_whatsapp", "targets": [m.group(1)], "message": body, "pattern": prefix}
-        elif tool == "play_youtube" and rest:
+        elif tool == "play_youtube" and rest and not _OTHER_APP_RE.search(rest):
             return {"tool": "play_youtube", "query": rest, "pattern": prefix}
         elif tool == "save_thought" and rest:
             return {"tool": "save_thought", "text": rest, "pattern": prefix}
