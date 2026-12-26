@@ -44,7 +44,7 @@ SYSTEM_PROMPT = """Ты — SkyJet v4.0, сверхбыстрый самообу
 6. Ты можешь возвращать СРАЗУ НЕСКОЛЬКО инструментов в массиве "tools", если в одной фразе несколько задач.
 7. Если пользователь просит «спроси у Gemini / ChatGPT как сделать ...» — отвечай на сам вопрос СРАЗУ в "reply" и оставляй "tools": []. НИКОГДА не возвращай "ios_action" с "open_app" и пустым "url".
 8. Если просит зайти внутрь чужого закрытого приложения на iPhone (например, посмотреть личный Instagram), честно и коротко скажи в "reply", что iOS не разрешает читать чужие приложения внутри iPhone, и НЕ возвращай "open_app".
-9. Для вопросов (книги, советы, погода, курсы, новости, «что означает...», инструкции, переводы, любые темы) используй приложенные живые данные и память пользователя, дай чёткий ответ сразу в "reply" и НЕ выкидывай пользователя в браузер (оставляй "tools": [] и "actions": []).
+9. Для вопросов (книги, советы, погода, курсы, новости, «что означает...», инструкции, переводы, любые темы) используй приложенные живые данные и память пользователя, дай чёткий ответ сразу в "reply" и НЕ выкидывай пользователя в браузер (оставляй "tools": [] и "actions": []). Никогда не выдумывай точное число подписчиков или живые цифры, если их нет в приложенных живых данных — честно скажи, что точные данные не найдены.
 """
 
 _CURRENCY_CACHE: Dict[str, Any] = {"ts": 0.0, "rates": {}}
@@ -460,45 +460,63 @@ def ask_gemini(
         method="POST",
     )
 
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            body = json.loads(resp.read().decode("utf-8"))
-        candidates = body.get("candidates") or []
-        parts = candidates[0]["content"]["parts"] if candidates else []
-        raw_reply = "".join(p.get("text", "") for p in parts)
-        parsed = parse_gemini_json(raw_reply)
-        for act in parsed.get("actions", []):
-            if isinstance(act, dict) and act.get("type") == "open_url":
-                if "google.com/search" in str(act.get("url") or "").lower():
-                    act["optional"] = True
-        parsed["engine"] = "gemini"
-        parsed["intent"] = "ai_plan"
-        parsed["model"] = model
-        parsed["latency_ms"] = round((time.perf_counter() - start) * 1000, 2)
-        parsed["platform"] = platform
-        return parsed
-    except urllib.error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", errors="ignore")[:200]
-        return {
-            "engine": "gemini_error",
-            "intent": "error",
-            "reply": f"Ошибка Gemini API ({exc.code}). Попробуй ещё раз.",
-            "error": detail,
-            "tools": [],
-            "actions": [],
-            "needs_confirmation": False,
-            "latency_ms": round((time.perf_counter() - start) * 1000, 2),
-            "platform": platform,
-        }
-    except Exception as exc:
-        return {
-            "engine": "gemini_error",
-            "intent": "error",
-            "reply": "Не удалось связаться с Gemini. Проверь интернет.",
-            "error": str(exc),
-            "tools": [],
-            "actions": [],
-            "needs_confirmation": False,
-            "latency_ms": round((time.perf_counter() - start) * 1000, 2),
-            "platform": platform,
-        }
+    last_err_code = 0
+    last_detail = ""
+    for attempt in range(2):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                body = json.loads(resp.read().decode("utf-8"))
+            candidates = body.get("candidates") or []
+            parts = candidates[0]["content"]["parts"] if candidates else []
+            raw_reply = "".join(p.get("text", "") for p in parts)
+            parsed = parse_gemini_json(raw_reply)
+            for act in parsed.get("actions", []):
+                if isinstance(act, dict) and act.get("type") == "open_url":
+                    if "google.com/search" in str(act.get("url") or "").lower():
+                        act["optional"] = True
+            parsed["engine"] = "gemini"
+            parsed["intent"] = "ai_plan"
+            parsed["model"] = model
+            parsed["latency_ms"] = round((time.perf_counter() - start) * 1000, 2)
+            parsed["platform"] = platform
+            return parsed
+        except urllib.error.HTTPError as exc:
+            last_err_code = exc.code
+            last_detail = exc.read().decode("utf-8", errors="ignore")[:200]
+            if exc.code in (429, 500, 502, 503, 504) and attempt == 0:
+                time.sleep(0.55)
+                continue
+            return {
+                "engine": "gemini_error",
+                "intent": "error",
+                "reply": f"Ошибка Gemini API ({last_err_code}). Попробуй ещё раз.",
+                "error": last_detail,
+                "tools": [],
+                "actions": [],
+                "needs_confirmation": False,
+                "latency_ms": round((time.perf_counter() - start) * 1000, 2),
+                "platform": platform,
+            }
+        except Exception as exc:
+            return {
+                "engine": "gemini_error",
+                "intent": "error",
+                "reply": "Не удалось связаться с Gemini. Проверь интернет.",
+                "error": str(exc),
+                "tools": [],
+                "actions": [],
+                "needs_confirmation": False,
+                "latency_ms": round((time.perf_counter() - start) * 1000, 2),
+                "platform": platform,
+            }
+    return {
+        "engine": "gemini_error",
+        "intent": "error",
+        "reply": f"Ошибка Gemini API ({last_err_code}). Попробуй ещё раз.",
+        "error": last_detail,
+        "tools": [],
+        "actions": [],
+        "needs_confirmation": False,
+        "latency_ms": round((time.perf_counter() - start) * 1000, 2),
+        "platform": platform,
+    }
