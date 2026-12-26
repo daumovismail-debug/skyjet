@@ -1,20 +1,28 @@
-"""SkyJet v4.0 HTTP server — self-learning local router + pattern compiler + Gemini tool brain + WhatsApp."""
+"""SkyJet v5.0 HTTP server — Vision Mentor Pointer + Safety Gate + Mac Skydive Bridge + Self-Learning Brain."""
 
 from __future__ import annotations
 
 import gzip
+import html as html_lib
 import json
 import mimetypes
 import os
 import threading
 import time
+import uuid
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
-from gemini_client import DEFAULT_MODEL, ask_gemini, resolve_youtube_video, transcribe_audio_gemini
+from gemini_client import (
+    DEFAULT_MODEL,
+    ask_gemini,
+    ask_gemini_mac_step,
+    resolve_youtube_video,
+    transcribe_audio_gemini,
+)
 from memory_engine import BrainMemory, DEFAULT_STATE_FILE
 from router import APP_SCHEMES_IOS, check_voice_guard, route_ios_shortcut_action, route_local_command
 from whatsapp_client import (
@@ -40,7 +48,145 @@ CONTACTS_FILE = DATA_DIR / "contacts.json"
 _MACROS_LOCK = threading.Lock()
 _HABITS_LOCK = threading.Lock()
 _CONTACTS_LOCK = threading.Lock()
+_VISION_LOCK = threading.Lock()
 _RECENT_SHORTCUTS: List[Dict[str, Any]] = []
+_VISION_CARDS: Dict[str, Dict[str, Any]] = {}
+
+_CONFIRM_YES_WORDS = {"да", "подтверждаю", "отправляй", "делай", "ок", "окей", "ага", "конечно", "yes", "ok"}
+_CONFIRM_NO_WORDS = {"нет", "отмена", "отмени", "не надо", "стоп", "cancel", "no"}
+
+
+def store_vision_card(image_b64: str, mime: str, x: float, y: float, label: str, reply: str) -> str:
+    card_id = uuid.uuid4().hex[:10]
+    now = time.time()
+    with _VISION_LOCK:
+        # Prune expired (> 10 min) or excess cards
+        expired = [k for k, v in _VISION_CARDS.items() if (now - float(v.get("ts", 0))) > 600]
+        for k in expired:
+            _VISION_CARDS.pop(k, None)
+        while len(_VISION_CARDS) >= 20:
+            oldest = min(_VISION_CARDS, key=lambda k: _VISION_CARDS[k].get("ts", 0))
+            _VISION_CARDS.pop(oldest, None)
+        _VISION_CARDS[card_id] = {
+            "ts": now,
+            "image_b64": image_b64,
+            "mime": mime or "image/jpeg",
+            "x": max(3.0, min(97.0, float(x))),
+            "y": max(3.0, min(97.0, float(y))),
+            "label": (label or "Нажми сюда")[:60],
+            "reply": (reply or "")[:500],
+        }
+    return card_id
+
+
+def render_vision_card_html(card: Dict[str, Any]) -> str:
+    mime = html_lib.escape(str(card.get("mime") or "image/jpeg"))
+    img_b64 = str(card.get("image_b64") or "")
+    x = float(card.get("x") or 50.0)
+    y = float(card.get("y") or 50.0)
+    label = html_lib.escape(str(card.get("label") or "Нажми сюда"))
+    reply = html_lib.escape(str(card.get("reply") or ""))
+    return f"""<!DOCTYPE html>
+<html lang="ru"><head><meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
+<title>SkyJet Наставник</title>
+<style>
+  body{{margin:0;background:#050816;color:#f8fafc;font-family:-apple-system,BlinkMacSystemFont,sans-serif;display:flex;flex-direction:column;min-height:100vh}}
+  .banner{{padding:14px 16px;background:rgba(16,25,54,.96);border-bottom:1px solid rgba(56,189,248,.35);font-size:15px;line-height:1.4}}
+  .stage{{position:relative;margin:10px auto;max-width:520px;width:94%;border-radius:16px;overflow:hidden;border:2px solid rgba(56,189,248,.5)}}
+  .stage img{{display:block;width:100%;height:auto}}
+  .pin{{position:absolute;left:{x:.1f}%;top:{y:.1f}%;transform:translate(-50%,-50%);pointer-events:none}}
+  .ring{{width:56px;height:56px;border-radius:50%;border:4px solid #ff3b30;box-shadow:0 0 0 6px rgba(255,59,48,.3),0 0 24px #ff3b30;animation:pulse 1.1s infinite}}
+  .tag{{position:absolute;left:50%;top:64px;transform:translateX(-50%);background:#ff3b30;color:#fff;font-weight:700;font-size:14px;padding:6px 12px;border-radius:999px;white-space:nowrap;box-shadow:0 6px 18px rgba(0,0,0,.45)}}
+  @keyframes pulse{{0%{{transform:scale(.92);opacity:1}}50%{{transform:scale(1.16);opacity:.78}}100%{{transform:scale(.92);opacity:1}}}}
+</style></head><body>
+<div class="banner">{reply}</div>
+<div class="stage">
+  <img src="data:{mime};base64,{img_b64}" alt="Экран" />
+  <div class="pin"><div class="ring"></div><div class="tag">{label}</div></div>
+</div></body></html>"""
+
+
+class MacBridge:
+    """Thread-safe task bridge between iPhone SkyJet and the user's live Mac Skydive Agent."""
+
+    def __init__(self) -> None:
+        self._cond = threading.Condition()
+        self._last_seen: float = 0.0
+        self._info: Dict[str, Any] = {}
+        self._pending: List[Dict[str, Any]] = []
+        self._waiting: Dict[str, Dict[str, Any]] = {}
+
+    def heartbeat(self, info: Dict[str, Any]) -> Dict[str, Any]:
+        with self._cond:
+            self._last_seen = time.time()
+            self._info = {
+                "host": str(info.get("host") or "Mac"),
+                "active_app": str(info.get("active_app") or ""),
+                "window_title": str(info.get("window_title") or ""),
+                "chrome_url": str(info.get("chrome_url") or ""),
+            }
+            return self.status_locked()
+
+    def is_online(self, max_age: float = 35.0) -> bool:
+        with self._cond:
+            return bool(self._last_seen and (time.time() - self._last_seen) <= max_age)
+
+    def status_locked(self, max_age: float = 35.0) -> Dict[str, Any]:
+        age = round(time.time() - self._last_seen, 1) if self._last_seen else None
+        online = bool(self._last_seen and (time.time() - self._last_seen) <= max_age)
+        return {"online": online, "age_sec": age, **self._info}
+
+    def status(self) -> Dict[str, Any]:
+        with self._cond:
+            return self.status_locked()
+
+    def poll(self, wait_sec: float = 12.0) -> Optional[Dict[str, Any]]:
+        deadline = time.time() + max(0.0, min(20.0, wait_sec))
+        with self._cond:
+            self._last_seen = time.time()
+            while not self._pending:
+                rem = deadline - time.time()
+                if rem <= 0:
+                    return None
+                self._cond.wait(timeout=rem)
+            return self._pending.pop(0)
+
+    def dispatch(self, task: str, timeout: float = 18.0) -> Dict[str, Any]:
+        with self._cond:
+            if not (self._last_seen and (time.time() - self._last_seen) <= 35.0):
+                return {
+                    "ok": False,
+                    "offline": True,
+                    "reply": "Мак сейчас не в сети. Запусти SkyJet Mac Agent на ноутбуке.",
+                }
+            task_id = uuid.uuid4().hex[:10]
+            ev = threading.Event()
+            slot: Dict[str, Any] = {"event": ev, "result": None}
+            self._waiting[task_id] = slot
+            self._pending.append({"task_id": task_id, "task": task, "created_at": time.time()})
+            self._cond.notify_all()
+
+        finished = ev.wait(timeout=timeout)
+        with self._cond:
+            self._waiting.pop(task_id, None)
+        if not finished or not slot["result"]:
+            return {
+                "ok": False,
+                "timeout": True,
+                "reply": "Мак принял задачу, но не успел ответить за 18 секунд.",
+            }
+        return dict(slot["result"])
+
+    def submit_result(self, task_id: str, reply: str, ok: bool = True, screenshot: str = "") -> bool:
+        with self._cond:
+            self._last_seen = time.time()
+            slot = self._waiting.get(task_id)
+            if not slot:
+                return False
+            slot["result"] = {"ok": ok, "reply": reply, "screenshot": screenshot}
+            slot["event"].set()
+            return True
 
 # Start clean: no pre-baked macros to memorize; SkyJet learns from user's own speech
 DEFAULT_MACROS: List[Dict[str, Any]] = []
@@ -208,11 +354,30 @@ def _base_shortcut_payload(
 
 
 class SkyJetHandler(BaseHTTPRequestHandler):
-    server_version = "SkyJet/4.0"
+    server_version = "SkyJet/5.0"
     macros_path: Path = MACROS_FILE
     habits_path: Path = HABITS_FILE
     contacts_path: Path = CONTACTS_FILE
     brain: BrainMemory = BrainMemory(DEFAULT_STATE_FILE)
+    mac_bridge: MacBridge = MacBridge()
+
+    def _public_base_url(self) -> str:
+        host = (self.headers.get("Host") or "skyjet-voice.onrender.com").strip()
+        proto = (self.headers.get("X-Forwarded-Proto") or "").strip().lower()
+        if not proto:
+            proto = "http" if host.startswith(("127.0.0.1", "localhost")) else "https"
+        return f"{proto}://{host}"
+
+    def _mac_auth_ok(self, body: Optional[Dict[str, Any]] = None, qs: Optional[Dict[str, List[str]]] = None) -> bool:
+        expected = (os.environ.get("SKYJET_MAC_TOKEN") or "").strip()
+        if not expected:
+            return True
+        got = (self.headers.get("X-SkyJet-Mac-Token") or "").strip()
+        if not got and body:
+            got = str(body.get("token") or "").strip()
+        if not got and qs:
+            got = str((qs.get("token") or [""])[0]).strip()
+        return got == expected
 
     def log_message(self, format: str, *args: Any) -> None:
         if os.environ.get("SKYJET_QUIET") != "1":
@@ -258,11 +423,13 @@ class SkyJetHandler(BaseHTTPRequestHandler):
                 {
                     "status": "ok",
                     "app": "SkyJet",
-                    "version": "4.0.0",
+                    "version": "5.0.0",
                     "gemini_configured": bool(os.environ.get("GEMINI_API_KEY")),
                     "gemini_model": DEFAULT_MODEL,
                     "whatsapp_configured": is_green_api_configured(),
                     "contacts_cached": get_cached_contacts_count(),
+                    "mac_online": self.mac_bridge.is_online(),
+                    "safety_gate": bool(self.brain.get_setting("safety_gate", True)),
                 },
             )
             return
@@ -271,7 +438,74 @@ class SkyJetHandler(BaseHTTPRequestHandler):
             snap = self.brain.get_stats_snapshot()
             snap["whatsapp_configured"] = is_green_api_configured()
             snap["contacts_cached"] = get_cached_contacts_count()
+            snap["mac_online"] = self.mac_bridge.is_online()
             self._send_json(HTTPStatus.OK, snap)
+            return
+
+        if path.startswith("/api/vision/"):
+            card_id = path.split("/api/vision/", 1)[1].strip()
+            with _VISION_LOCK:
+                card = _VISION_CARDS.get(card_id)
+            if not card:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "Vision guide expired"})
+                return
+            html_bytes = render_vision_card_html(card).encode("utf-8")
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(html_bytes)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            if not head_only:
+                self.wfile.write(html_bytes)
+            return
+
+        if path == "/api/mac/status":
+            self._send_json(HTTPStatus.OK, self.mac_bridge.status())
+            return
+
+        if path == "/api/mac/poll":
+            qs = parse_qs(parsed.query)
+            if not self._mac_auth_ok(qs=qs):
+                self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Invalid mac token"})
+                return
+            wait_sec = float((qs.get("wait") or ["12"])[0])
+            task = self.mac_bridge.poll(wait_sec=wait_sec)
+            self._send_json(HTTPStatus.OK, {"task": task})
+            return
+
+        if path == "/api/mac/heartbeat":
+            if not self._mac_auth_ok(body=body):
+                self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Invalid mac token"})
+                return
+            st = self.mac_bridge.heartbeat(body)
+            self._send_json(HTTPStatus.OK, st)
+            return
+
+        if path == "/api/mac/result":
+            if not self._mac_auth_ok(body=body):
+                self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Invalid mac token"})
+                return
+            tid = str(body.get("task_id") or "").strip()
+            ok = bool(body.get("ok", True))
+            reply = str(body.get("reply") or "Готово.")
+            shot = str(body.get("screenshot") or "")
+            delivered = self.mac_bridge.submit_result(tid, reply=reply, ok=ok, screenshot=shot)
+            self._send_json(HTTPStatus.OK, {"delivered": delivered})
+            return
+
+        if path == "/api/mac/plan_step":
+            if not self._mac_auth_ok(body=body):
+                self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Invalid mac token"})
+                return
+            step = ask_gemini_mac_step(
+                task=str(body.get("task") or ""),
+                screen_b64=str(body.get("screenshot") or "") or None,
+                window_info=str(body.get("window_info") or ""),
+                chrome_context=str(body.get("chrome_context") or ""),
+                step_history=body.get("step_history") if isinstance(body.get("step_history"), list) else [],
+                api_key=str(body.get("apiKey") or "").strip() or None,
+            )
+            self._send_json(HTTPStatus.OK, step)
             return
 
         if path == "/api/memory":
@@ -598,14 +832,19 @@ class SkyJetHandler(BaseHTTPRequestHandler):
         user_text: str,
         contacts: List[Dict[str, Any]],
         for_shortcut: bool,
+        session_id: str = "default",
+        screenshot: Optional[str] = None,
+        screenshot_mime: str = "image/jpeg",
+        base_reply: str = "",
     ) -> Dict[str, Any]:
-        """Execute structured tools returned by Gemini Flash (WhatsApp, YouTube, memory, thoughts, iOS)."""
+        """Execute structured tools returned by Gemini Flash (WhatsApp, YouTube, Vision Pointer, Mac Bridge, memory, iOS)."""
         extra_replies: List[str] = []
         web_actions: List[Dict[str, Any]] = []
         shortcut_override: Dict[str, Any] = {}
         last_contact = ""
         side_effect_ran = False
         executed_tools: List[str] = []
+        vision_url = ""
 
         for t in tools:
             if not isinstance(t, dict):
@@ -626,6 +865,16 @@ class SkyJetHandler(BaseHTTPRequestHandler):
                 if not targets or not msg:
                     continue
                 side_effect_ran = True
+                if len(targets) >= 2 and bool(self.brain.get_setting("safety_gate", True)):
+                    self.brain.set_pending_action(
+                        session_id,
+                        {"type": "send_whatsapp", "targets": targets, "message": msg},
+                    )
+                    executed_tools.append("safety_gate:send_whatsapp")
+                    extra_replies.append(
+                        f"Подтверди отправку в WhatsApp сразу для {', '.join(targets)} с текстом «{msg}». Скажи Да или Отмена."
+                    )
+                    continue
                 executed_tools.append("send_whatsapp")
                 self.brain.learn_pattern(user_text, "send_whatsapp")
                 if is_green_api_configured():
@@ -706,6 +955,34 @@ class SkyJetHandler(BaseHTTPRequestHandler):
                     self.brain.add_thought(thought_text)
                     self.brain.learn_pattern(user_text, "save_thought")
 
+            elif tname == "screen_pointer" and screenshot:
+                side_effect_ran = True
+                executed_tools.append("screen_pointer")
+                px = float(t.get("x") or 50.0)
+                py = float(t.get("y") or 50.0)
+                lbl = str(t.get("label") or "Нажми сюда").strip()
+                card_id = store_vision_card(
+                    screenshot,
+                    screenshot_mime,
+                    px,
+                    py,
+                    lbl,
+                    base_reply or lbl,
+                )
+                vision_url = f"{self._public_base_url()}/api/vision/{card_id}"
+                shortcut_override.update({"action": "show_guide", "url": vision_url, "message": lbl})
+                web_actions.append(
+                    {"type": "open_url", "url": vision_url, "label": f"🎯 Показать на экране: {lbl}"}
+                )
+
+            elif tname == "mac_task":
+                mtask = str(t.get("task") or user_text).strip()
+                if mtask:
+                    side_effect_ran = True
+                    executed_tools.append("mac_task")
+                    mres = self.mac_bridge.dispatch(mtask)
+                    extra_replies.append(str(mres.get("reply") or "Выполнено на Mac."))
+
             elif tname == "ios_action":
                 act = str(t.get("action") or "").strip().lower()
                 if act in ("set_volume", "set_brightness", "flashlight", "timer", "reminder", "note", "open_app", "open_url"):
@@ -747,7 +1024,59 @@ class SkyJetHandler(BaseHTTPRequestHandler):
             "last_contact": last_contact,
             "side_effect_ran": side_effect_ran,
             "executed_tools": executed_tools,
+            "vision_url": vision_url,
         }
+
+    def _try_handle_pending_confirmation(
+        self,
+        text: str,
+        session_id: str,
+        contacts: List[Dict[str, Any]],
+        for_shortcut: bool,
+        req_t0: float,
+    ) -> Optional[Tuple[Dict[str, Any], str]]:
+        sess = self.brain.get_session(session_id)
+        pending = sess.get("pending_action")
+        if not pending:
+            return None
+        norm = " ".join(text.lower().strip(" .,!?").split())
+        if norm in _CONFIRM_NO_WORDS:
+            self.brain.pop_pending_action(session_id)
+            lat = round((time.perf_counter() - req_t0) * 1000, 2)
+            reply = "Хорошо, отменил."
+            if for_shortcut:
+                return _base_shortcut_payload(engine="local", action="speak", reply=reply, latency_ms=lat), ""
+            return {"engine": "local", "intent": "confirm_no", "reply": reply, "actions": [], "needs_confirmation": False, "latency_ms": lat}, ""
+        if norm in _CONFIRM_YES_WORDS:
+            self.brain.pop_pending_action(session_id)
+            if pending.get("type") == "send_whatsapp":
+                targets = pending.get("targets") or []
+                msg = str(pending.get("message") or "")
+                lc = targets[0] if targets else ""
+                if is_green_api_configured():
+                    outcome = self._send_to_whatsapp_targets(targets, msg, contacts)
+                    if outcome["sent"]:
+                        names = ", ".join(s["name"] for s in outcome["sent"])
+                        lc = outcome["sent"][0]["name"]
+                        reply = f"Подтверждено. Отправил в WhatsApp для {names}: {msg}."
+                    else:
+                        reply = "Подтверждено, но не удалось найти контакты в WhatsApp."
+                else:
+                    reply = f"Подтверждено. Отправляю в WhatsApp для {', '.join(targets)}: {msg}."
+                lat = round((time.perf_counter() - req_t0) * 1000, 2)
+                if for_shortcut:
+                    res = _base_shortcut_payload(
+                        engine="local",
+                        action="speak" if is_green_api_configured() else "send_whatsapp",
+                        reply=reply,
+                        target=lc,
+                        message=msg,
+                        latency_ms=lat,
+                    )
+                    res["confirmed"] = True
+                    return res, lc
+                return {"engine": "local", "intent": "confirm_yes", "confirmed": True, "reply": reply, "actions": [], "needs_confirmation": False, "latency_ms": lat}, lc
+        return None
 
     # ------------------------------------------------------------------
     # POST Endpoints
@@ -760,6 +1089,41 @@ class SkyJetHandler(BaseHTTPRequestHandler):
             body = self._read_json()
         except Exception:
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid JSON"})
+            return
+
+        if path == "/api/mac/heartbeat":
+            if not self._mac_auth_ok(body=body):
+                self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Invalid mac token"})
+                return
+            st = self.mac_bridge.heartbeat(body)
+            self._send_json(HTTPStatus.OK, st)
+            return
+
+        if path == "/api/mac/result":
+            if not self._mac_auth_ok(body=body):
+                self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Invalid mac token"})
+                return
+            tid = str(body.get("task_id") or "").strip()
+            ok = bool(body.get("ok", True))
+            reply = str(body.get("reply") or "Готово.")
+            shot = str(body.get("screenshot") or "")
+            delivered = self.mac_bridge.submit_result(tid, reply=reply, ok=ok, screenshot=shot)
+            self._send_json(HTTPStatus.OK, {"delivered": delivered})
+            return
+
+        if path == "/api/mac/plan_step":
+            if not self._mac_auth_ok(body=body):
+                self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Invalid mac token"})
+                return
+            step = ask_gemini_mac_step(
+                task=str(body.get("task") or ""),
+                screen_b64=str(body.get("screenshot") or "") or None,
+                window_info=str(body.get("window_info") or ""),
+                chrome_context=str(body.get("chrome_context") or ""),
+                step_history=body.get("step_history") if isinstance(body.get("step_history"), list) else [],
+                api_key=str(body.get("apiKey") or "").strip() or None,
+            )
+            self._send_json(HTTPStatus.OK, step)
             return
 
         if path == "/api/memory":
@@ -834,10 +1198,11 @@ class SkyJetHandler(BaseHTTPRequestHandler):
 
         if path == "/api/command":
             text = str(body.get("text") or "").strip()
-            if not text:
+            screenshot = str(body.get("screenshot") or "").strip()
+            if not text and not screenshot:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Empty command text"})
                 return
-            result = self._execute_command_pipeline(text=text, body=body)
+            result = self._execute_command_pipeline(text=text or "Опиши коротко, что на изображении.", body=body)
             self._send_json(HTTPStatus.OK, result)
             return
 
@@ -953,6 +1318,15 @@ class SkyJetHandler(BaseHTTPRequestHandler):
 
         # Fast Layers (when no screenshot is attached)
         if not screenshot:
+            # Layer 0.2: Safety Gate confirmation ("Да" / "Отмена")
+            conf = self._try_handle_pending_confirmation(
+                text, session_id=session_id, contacts=contacts, for_shortcut=True, req_t0=req_t0
+            )
+            if conf is not None:
+                c_res, c_lc = conf
+                self._finalize_shortcut(c_res, session_id=session_id, user_text=text, last_contact=c_lc, req_t0=req_t0)
+                return
+
             norm_in = " ".join(text.lower().split())
             if norm_in in ("повтори", "еще раз", "ещё раз", "repeat") and _RECENT_SHORTCUTS:
                 text = _RECENT_SHORTCUTS[-1]["text"]
@@ -990,6 +1364,32 @@ class SkyJetHandler(BaseHTTPRequestHandler):
             if sc_res is not None:
                 orig_action = sc_res.get("action")
                 last_contact = ""
+
+                if orig_action == "safety_toggle":
+                    enabled = bool(sc_res.get("value"))
+                    self.brain.set_setting("safety_gate", enabled)
+                    sc_res["action"] = "speak"
+                    self._finalize_shortcut(sc_res, session_id=session_id, user_text=text, req_t0=req_t0)
+                    return
+
+                if orig_action == "mac_status":
+                    mst = self.mac_bridge.status()
+                    sc_res["action"] = "speak"
+                    if mst["online"]:
+                        win = mst.get("active_app") or "рабочий стол"
+                        sc_res["reply"] = f"Мак в сети ({mst.get('host', 'Mac')}), сейчас открыто: {win}."
+                    else:
+                        sc_res["reply"] = "Мак сейчас не в сети. Запусти start_mac_agent.sh на компьютере."
+                    self._finalize_shortcut(sc_res, session_id=session_id, user_text=text, req_t0=req_t0)
+                    return
+
+                if orig_action == "mac_task":
+                    mres = self.mac_bridge.dispatch(str(sc_res.get("message") or text))
+                    sc_res["action"] = "speak"
+                    sc_res["engine"] = "mac_agent"
+                    sc_res["reply"] = str(mres.get("reply") or "Выполнено на Mac.")
+                    self._finalize_shortcut(sc_res, session_id=session_id, user_text=text, req_t0=req_t0)
+                    return
 
                 if orig_action == "habits_report":
                     sc_res["action"] = "speak"
@@ -1059,6 +1459,20 @@ class SkyJetHandler(BaseHTTPRequestHandler):
                     )
                     sc_res["action"] = "speak"
                 elif orig_action == "send_whatsapp":
+                    wa_targets = sc_res.get("targets") or ([sc_res["target"]] if sc_res.get("target") else [])
+                    if len(wa_targets) >= 2 and bool(self.brain.get_setting("safety_gate", True)):
+                        self.brain.set_pending_action(
+                            session_id,
+                            {"type": "send_whatsapp", "targets": wa_targets, "message": str(sc_res.get("message") or "")},
+                        )
+                        sc_res["action"] = "speak"
+                        sc_res["awaiting_confirmation"] = True
+                        sc_res["reply"] = (
+                            f"Подтверди отправку в WhatsApp сразу для {', '.join(wa_targets)} с текстом "
+                            f"«{sc_res.get('message', '')}». Скажи Да или Отмена."
+                        )
+                        self._finalize_shortcut(sc_res, session_id=session_id, user_text=text, req_t0=req_t0)
+                        return
                     last_contact = str(sc_res.get("target") or "")
                     if is_green_api_configured():
                         sc_res = self._dispatch_autonomous_whatsapp_shortcut(sc_res, contacts)
@@ -1097,7 +1511,7 @@ class SkyJetHandler(BaseHTTPRequestHandler):
                 self._finalize_shortcut(sc_res, session_id=session_id, user_text=text, req_t0=req_t0)
                 return
 
-        # Layer 2: Gemini 3.5 Flash Lite Universal Tool Brain (+ parallel live web + personal memory!)
+        # Layer 2: Gemini 3.5 Flash Lite Universal Tool Brain (+ Vision Mentor + Mac Bridge + live web + memory!)
         facts_list = [f["text"] for f in self.brain.list_facts()]
         ai = ask_gemini(
             text=text or "Опиши коротко, что на экране, и чем помочь.",
@@ -1106,6 +1520,7 @@ class SkyJetHandler(BaseHTTPRequestHandler):
             contacts=contacts,
             facts=facts_list,
             last_contact=session.get("last_contact", ""),
+            mac_online=self.mac_bridge.is_online(),
             image_b64=screenshot,
             image_mime=screenshot_mime,
             platform="ios_shortcut",
@@ -1115,6 +1530,10 @@ class SkyJetHandler(BaseHTTPRequestHandler):
             user_text=text,
             contacts=contacts,
             for_shortcut=True,
+            session_id=session_id,
+            screenshot=screenshot,
+            screenshot_mime=screenshot_mime,
+            base_reply=str(ai.get("reply") or ""),
         )
         reply = str(ai.get("reply") or "Готово.").strip()
         if tool_exec["extra_replies"]:
@@ -1183,6 +1602,8 @@ class SkyJetHandler(BaseHTTPRequestHandler):
         client_contacts = body.get("contacts") if isinstance(body.get("contacts"), list) else []
         contacts = client_contacts + load_contacts(self.contacts_path)
         all_macros = client_macros + load_macros(self.macros_path)
+        screenshot = str(body.get("screenshot") or "").strip() or None
+        screenshot_mime = str(body.get("screenshotMime") or "image/jpeg")
 
         # Layer 0: Voice Guard ("Старт SkyJet" -> codeword verification)
         if bool(body.get("guardEnabled")):
@@ -1197,8 +1618,19 @@ class SkyJetHandler(BaseHTTPRequestHandler):
             if guard_result is not None:
                 return guard_result
 
+        if not screenshot:
+            conf = self._try_handle_pending_confirmation(
+                text, session_id=session_id, contacts=contacts, for_shortcut=False, req_t0=req_t0
+            )
+            if conf is not None:
+                c_res, c_lc = conf
+                c_res["platform"] = platform
+                self.brain.record_telemetry("local", c_res.get("latency_ms", 0))
+                self.brain.update_session(session_id, text, str(c_res.get("reply") or ""), last_contact=c_lc)
+                return c_res
+
         # Layer 0.5: Compiled self-learned speech pattern (< 3ms, zero LLM!)
-        compiled = self.brain.match_compiled_pattern(text)
+        compiled = None if screenshot else self.brain.match_compiled_pattern(text)
         if compiled is not None:
             res, lc = self._execute_compiled_pattern(compiled, contacts, for_shortcut=False, req_t0=req_t0)
             res["platform"] = platform
@@ -1207,7 +1639,7 @@ class SkyJetHandler(BaseHTTPRequestHandler):
             return res
 
         # Layer 1: Ultra-fast local router (< 5ms)
-        local_result = route_local_command(
+        local_result = None if screenshot else route_local_command(
             text,
             platform=platform,
             macros=all_macros,
@@ -1218,7 +1650,20 @@ class SkyJetHandler(BaseHTTPRequestHandler):
             intent = str(local_result.get("intent") or "")
             last_contact = ""
 
-            if intent == "habits_report":
+            if intent == "safety_toggle":
+                self.brain.set_setting("safety_gate", bool(local_result.get("value")))
+            elif intent == "mac_status":
+                mst = self.mac_bridge.status()
+                if mst["online"]:
+                    win = mst.get("active_app") or "рабочий стол"
+                    local_result["reply"] = f"Мак в сети ({mst.get('host', 'Mac')}), открыто: {win}."
+                else:
+                    local_result["reply"] = "Мак сейчас не в сети. Запусти start_mac_agent.sh на ноутбуке."
+            elif intent == "mac_task":
+                mres = self.mac_bridge.dispatch(str(local_result.get("message") or text))
+                local_result["engine"] = "mac_agent"
+                local_result["reply"] = str(mres.get("reply") or "Выполнено на Mac.")
+            elif intent == "habits_report":
                 local_result["reply"] = self._build_habits_and_speed_reply()
             elif intent in ("remember_fact", "recall_facts", "forget_fact", "save_thought", "recall_thoughts"):
                 mem_reply = self._handle_memory_or_thoughts_local(intent, str(local_result.get("message") or ""))
@@ -1275,7 +1720,7 @@ class SkyJetHandler(BaseHTTPRequestHandler):
             return local_result
 
         # Layer 1.5: Semantic Q&A Cache (< 2ms for repeated stable questions!)
-        cached_reply = self.brain.get_cached_answer(text)
+        cached_reply = None if screenshot else self.brain.get_cached_answer(text)
         if cached_reply:
             total_ms = round((time.perf_counter() - req_t0) * 1000, 2)
             self.brain.record_telemetry("cache", total_ms)
@@ -1290,15 +1735,18 @@ class SkyJetHandler(BaseHTTPRequestHandler):
                 "platform": platform,
             }
 
-        # Layer 2: Gemini Flash Universal Tool Brain (+ personal memory + parallel live web)
+        # Layer 2: Gemini Flash Universal Tool Brain (+ Vision Mentor + Mac Bridge + personal memory + live web)
         facts_list = [f["text"] for f in self.brain.list_facts()]
         ai_result = ask_gemini(
-            text=text,
+            text=text or "Опиши коротко, что на изображении, и чем помочь.",
             api_key=api_key,
             history=history,
             contacts=contacts,
             facts=facts_list,
             last_contact=session.get("last_contact", ""),
+            mac_online=self.mac_bridge.is_online(),
+            image_b64=screenshot,
+            image_mime=screenshot_mime,
             platform=platform,
         )
         tool_exec = self._execute_gemini_tools(
@@ -1306,6 +1754,10 @@ class SkyJetHandler(BaseHTTPRequestHandler):
             user_text=text,
             contacts=contacts,
             for_shortcut=False,
+            session_id=session_id,
+            screenshot=screenshot,
+            screenshot_mime=screenshot_mime,
+            base_reply=str(ai_result.get("reply") or ""),
         )
         if tool_exec["extra_replies"]:
             extra = " ".join(tool_exec["extra_replies"])
@@ -1317,7 +1769,7 @@ class SkyJetHandler(BaseHTTPRequestHandler):
         if tool_exec["executed_tools"]:
             ai_result["executed_tools"] = tool_exec["executed_tools"]
 
-        if not tool_exec["side_effect_ran"] and ai_result.get("engine") == "gemini":
+        if not tool_exec["side_effect_ran"] and not screenshot and ai_result.get("engine") == "gemini":
             self.brain.cache_answer(text, str(ai_result.get("reply") or ""))
 
         habit_info = record_habit(
@@ -1451,6 +1903,7 @@ def create_server(
     brain_path: Path = DEFAULT_STATE_FILE,
 ) -> ThreadingHTTPServer:
     brain = BrainMemory(state_path=brain_path)
+    mac_bridge = MacBridge()
     handler_cls = type(
         "BoundSkyJetHandler",
         (SkyJetHandler,),
@@ -1459,6 +1912,7 @@ def create_server(
             "habits_path": habits_path,
             "contacts_path": contacts_path,
             "brain": brain,
+            "mac_bridge": mac_bridge,
         },
     )
     return ThreadingHTTPServer((host, port), handler_cls)
@@ -1469,7 +1923,7 @@ def main() -> None:
     port = int(os.environ.get("PORT", "8080"))
     start_contacts_warmer()
     server = create_server(host=host, port=port)
-    print(f"SkyJet v4.0 server running on http://{host}:{port}", flush=True)
+    print(f"SkyJet v5.0 server running on http://{host}:{port}", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

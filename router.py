@@ -330,7 +330,49 @@ def route_local_command(
             "needs_confirmation": False,
         }
 
-    # 2b. SkyJet v4.0 memory, thoughts («Мысли»), WhatsApp reading, context reply & speed report
+    # 2b. SkyJet v5.0 safety gate toggle, Mac bridge, memory, thoughts («Мысли»), WhatsApp reading & speed report
+    if result is None and re.search(r"^(?:включи|активируй)\s+защит\w*", norm):
+        result = {
+            "engine": "local",
+            "intent": "safety_toggle",
+            "value": 1,
+            "reply": "Включил защиту опасных действий: буду просить подтверждение перед массовой рассылкой и удалением.",
+            "actions": [],
+            "needs_confirmation": False,
+        }
+    elif result is None and re.search(r"^(?:выключи|отключи)\s+защит\w*", norm):
+        result = {
+            "engine": "local",
+            "intent": "safety_toggle",
+            "value": 0,
+            "reply": "Выключил защиту действий — выполняю команды сразу без подтверждения.",
+            "actions": [],
+            "needs_confirmation": False,
+        }
+    elif result is None and re.search(r"(?:мак\s+в\s+сети|статус\s+мака|компьютер\s+в\s+сети|ноутбук\s+в\s+сети)", norm):
+        result = {
+            "engine": "local",
+            "intent": "mac_status",
+            "reply": "",
+            "actions": [],
+            "needs_confirmation": False,
+        }
+    elif result is None:
+        mac_m = re.search(
+            r"^(?:на\s+(?:маке|макбуке|компьютере|ноутбуке|компе)|через\s+(?:мак|компьютер|ноутбук))[,:\s]+(.+)",
+            text,
+            flags=re.IGNORECASE,
+        )
+        if mac_m:
+            result = {
+                "engine": "local",
+                "intent": "mac_task",
+                "message": mac_m.group(1).strip(),
+                "reply": "",
+                "actions": [],
+                "needs_confirmation": False,
+            }
+
     if result is None and re.search(
         r"(?:мои\s+привычки|что\s+на\s+автомате|какие\s+автоматы|статистика|чему\s+ты\s+научился|как\s+ты\s+стал\s+быстрее)",
         norm,
@@ -932,7 +974,21 @@ def route_ios_shortcut_action(
     if norm in ("стоп", "хватит", "отбой", "выход", "закончили", "пока", "stop"):
         return _flat("stop", "Выключаюсь.", continue_loop=False)
 
-    # 1b. Self-learning stats, personal memory, «Мысли», WhatsApp reading & context reply
+    # 1b. SkyJet v5.0 safety gate toggle, Mac bridge, self-learning stats, memory, «Мысли», WhatsApp reading & context reply
+    if re.search(r"^(?:включи|активируй)\s+защит\w*", norm):
+        return _flat("safety_toggle", "Включил защиту опасных действий.", value=1)
+    if re.search(r"^(?:выключи|отключи)\s+защит\w*", norm):
+        return _flat("safety_toggle", "Выключил защиту действий.", value=0)
+    if re.search(r"(?:мак\s+в\s+сети|статус\s+мака|компьютер\s+в\s+сети|ноутбук\s+в\s+сети)", norm):
+        return _flat("mac_status", "")
+    mac_sc_m = re.search(
+        r"^(?:на\s+(?:маке|макбуке|компьютере|ноутбуке|компе)|через\s+(?:мак|компьютер|ноутбук))[,:\s]+(.+)",
+        text,
+        flags=re.IGNORECASE,
+    )
+    if mac_sc_m:
+        return _flat("mac_task", "", message=mac_sc_m.group(1).strip())
+
     if re.search(r"(?:мои\s+привычки|что\s+на\s+автомате|какие\s+автоматы|статистика|чему\s+ты\s+научился|как\s+ты\s+стал\s+быстрее)", norm):
         return _flat("habits_report", "")
     if norm in ("повтори", "еще раз", "ещё раз", "repeat"):

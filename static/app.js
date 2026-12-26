@@ -311,16 +311,39 @@
     }
   }
 
-  async function sendCommand(text) {
-    const cleaned = (text || "").trim();
-    if (!cleaned) return;
+  function compressImageToBase64(file, maxW = 800) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => {
+        const img = new Image();
+        img.onload = () => {
+          const scale = Math.min(1, maxW / (img.width || maxW));
+          const canvas = document.createElement("canvas");
+          canvas.width = Math.max(1, Math.round(img.width * scale));
+          canvas.height = Math.max(1, Math.round(img.height * scale));
+          const ctx = canvas.getContext("2d");
+          ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+          const dataUrl = canvas.toDataURL("image/jpeg", 0.72);
+          resolve(dataUrl.split(",")[1] || "");
+        };
+        img.onerror = reject;
+        img.src = reader.result;
+      };
+      reader.onerror = reject;
+      reader.readAsDataURL(file);
+    });
+  }
 
-    if (!["отмени", "отмена", "повтори", "еще раз", "ещё раз"].includes(cleaned.toLowerCase())) {
+  async function sendCommand(text, imageB64 = "") {
+    const cleaned = (text || "").trim();
+    if (!cleaned && !imageB64) return;
+
+    if (cleaned && !["отмени", "отмена", "повтори", "еще раз", "ещё раз"].includes(cleaned.toLowerCase())) {
       state.lastCommand = cleaned;
     }
 
-    $("liveTranscript").textContent = `«${cleaned}»`;
-    $("statusPill").textContent = "Выполняю...";
+    $("liveTranscript").textContent = imageB64 ? `📷 ${cleaned || "Смотрю изображение..."}` : `«${cleaned}»`;
+    $("statusPill").textContent = imageB64 ? "Смотрю кадр..." : "Выполняю...";
     const t0 = performance.now();
 
     try {
@@ -329,6 +352,8 @@
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           text: cleaned,
+          screenshot: imageB64 || undefined,
+          screenshotMime: imageB64 ? "image/jpeg" : undefined,
           platform: "ios",
           sessionId: "web-iphone",
           apiKey: state.apiKey,
@@ -341,10 +366,10 @@
         }),
       });
       const data = await res.json();
-      handleCommandResponse(cleaned, data, Math.round(performance.now() - t0));
+      handleCommandResponse(cleaned || "📷 Кадр", data, Math.round(performance.now() - t0));
     } catch (err) {
       $("statusPill").textContent = "Нет связи с сервером";
-      addFeedCard(cleaned, {
+      addFeedCard(cleaned || "📷 Кадр", {
         engine: "error",
         reply: "Не удалось связаться с сервером SkyJet.",
         latency_ms: 0,
@@ -740,9 +765,12 @@
       const th = await tRes.json();
 
       const patterns = (stats.compiled_patterns || []).map((p) => `«${p.prefix}»`).join(", ");
+      const macState = stats.mac_online ? "🟢 Онлайн" : "⚪ Оффлайн";
+      const safeState = stats.safety_gate ? "ВКЛ" : "ВЫКЛ";
       summaryEl.innerHTML =
         `⚡ Мгновенных ответов: <strong>${stats.fast_percent ?? 0}%</strong> · Средняя скорость: <strong>${stats.avg_latency_ms ?? 0} ms</strong><br>` +
-        `Запросов: ${stats.total_requests ?? 0} · Кэш: ${stats.cache_hits ?? 0} · Контакты WA в памяти: ${stats.contacts_cached ?? 0}` +
+        `Запросов: ${stats.total_requests ?? 0} · Кэш: ${stats.cache_hits ?? 0} · Контакты WA: ${stats.contacts_cached ?? 0}<br>` +
+        `Mac-агент: <strong>${macState}</strong> · Защита действий: <strong>${safeState}</strong>` +
         (patterns ? `<br>Выученные слова-триггеры: <strong>${patterns}</strong>` : "");
 
       const facts = mem.facts || [];
@@ -872,6 +900,24 @@
       input.value = "";
       sendCommand(val);
     });
+
+    if ($("visionBtn") && $("visionInput")) {
+      $("visionBtn").addEventListener("click", () => $("visionInput").click());
+      $("visionInput").addEventListener("change", async (e) => {
+        const file = e.target.files && e.target.files[0];
+        if (!file) return;
+        const promptText = $("commandInput").value.trim() || "Что на этом экране и чем помочь?";
+        $("commandInput").value = "";
+        try {
+          const b64 = await compressImageToBase64(file, 800);
+          sendCommand(promptText, b64);
+        } catch (_) {
+          $("liveTranscript").textContent = "Не удалось обработать фото.";
+        } finally {
+          $("visionInput").value = "";
+        }
+      });
+    }
 
     document.querySelectorAll("#quickChips .chip-btn").forEach((btn) => {
       btn.addEventListener("click", () => sendCommand(btn.dataset.cmd));

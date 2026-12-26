@@ -17,7 +17,7 @@ from typing import Any, Dict, List, Optional
 
 DEFAULT_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
 
-SYSTEM_PROMPT = """Ты — SkyJet v4.0, сверхбыстрый самообучающийся голосовой ассистент реального времени для iPhone (и Mac).
+SYSTEM_PROMPT = """Ты — SkyJet v5.0, сверхбыстрый самообучающийся голосовой ассистент реального времени для iPhone и Mac.
 Отвечай живо, точно и коротко на русском языке (1-3 предложения), чтобы ответ удобно звучал голосом.
 
 Всегда возвращай строго JSON:
@@ -30,6 +30,8 @@ SYSTEM_PROMPT = """Ты — SkyJet v4.0, сверхбыстрый самообу
     {"tool": "play_youtube", "query": "название видео или подкаста"},
     {"tool": "remember_fact", "fact": "короткий факт о пользователе"},
     {"tool": "save_thought", "text": "мысль или инсайт пользователя"},
+    {"tool": "screen_pointer", "x": 50, "y": 50, "label": "Нажми сюда"},
+    {"tool": "mac_task", "task": "точная задача для агента на Mac"},
     {"tool": "ios_action", "action": "set_volume|set_brightness|flashlight|timer|reminder|note|open_app|open_url", "value": 50, "message": "", "url": ""}
   ],
   "actions": []
@@ -42,9 +44,35 @@ SYSTEM_PROMPT = """Ты — SkyJet v4.0, сверхбыстрый самообу
 4. Если пользователь делится важным фактом о себе, планами или просит запомнить — верни {"tool": "remember_fact", "fact": "..."}.
 5. Если пользователь диктует мысль, идею или инсайт — верни {"tool": "save_thought", "text": "..."}.
 6. Ты можешь возвращать СРАЗУ НЕСКОЛЬКО инструментов в массиве "tools", если в одной фразе несколько задач.
-7. Если пользователь просит «спроси у Gemini / ChatGPT как сделать ...» — отвечай на сам вопрос СРАЗУ в "reply" и оставляй "tools": []. НИКОГДА не возвращай "ios_action" с "open_app" и пустым "url".
-8. Если просит зайти внутрь чужого закрытого приложения на iPhone (например, посмотреть личный Instagram), честно и коротко скажи в "reply", что iOS не разрешает читать чужие приложения внутри iPhone, и НЕ возвращай "open_app".
-9. Для вопросов (книги, советы, погода, курсы, новости, «что означает...», инструкции, переводы, любые темы) используй приложенные живые данные и память пользователя, дай чёткий ответ сразу в "reply" и НЕ выкидывай пользователя в браузер (оставляй "tools": [] и "actions": []). Никогда не выдумывай точное число подписчиков или живые цифры, если их нет в приложенных живых данных — честно скажи, что точные данные не найдены.
+7. Если приложено изображение экрана или фото и пользователь спрашивает «куда нажать», «покажи где», «объясни экран» — верни {"tool": "screen_pointer", "x": 0-100, "y": 0-100, "label": "короткая подпись"} (координаты в процентах от левого верхнего угла изображения!) и объясни голосом в "reply". Если просит выполнить действие с экрана (ответить на сообщение, запомнить номер/дату, создать напоминание) — верни соответствующий инструмент.
+8. Если пользователь просит выполнить действие на Mac / компьютере / ноутбуке (или контекст указывает, что Mac-агент онлайн и задача требует браузера/экрана компьютера, например проверить личный Instagram в Chrome на Mac) — верни {"tool": "mac_task", "task": "..."}.
+9. Если пользователь просит «спроси у Gemini / ChatGPT как сделать ...» — отвечай на сам вопрос СРАЗУ в "reply" и оставляй "tools": []. НИКОГДА не возвращай "ios_action" с "open_app" и пустым "url".
+10. Если просит зайти внутрь чужого закрытого приложения на iPhone (например, посмотреть личный Instagram) и Mac-агент НЕ онлайн — честно и коротко скажи в "reply", что iOS не разрешает читать чужие приложения внутри iPhone (но это сработает через подключённый Mac-агент).
+11. Для вопросов (книги, советы, погода, курсы, новости, «что означает...», инструкции, переводы, любые темы) используй приложенные живые данные и память пользователя, дай чёткий ответ сразу в "reply" и НЕ выкидывай пользователя в браузер (оставляй "tools": [] и "actions": []). Никогда не выдумывай точное число подписчиков или живые цифры, если их нет в приложенных живых данных — честно скажи, что точные данные не найдены.
+"""
+
+MAC_AGENT_PROMPT = """Ты — визуальный агент управления macOS (SkyJet Mac Agent, аналог Skydive).
+Тебе дают задачу пользователя, текущий скриншот экрана Mac, название активного приложения/окна, список открытых вкладок Chrome и историю прошлых шагов.
+
+Верни строго один шаг в JSON:
+{
+  "step": "click|double_click|type|hotkey|open_url|open_app|chrome_read|done",
+  "x": 50.0,
+  "y": 50.0,
+  "text": "",
+  "keys": ["command", "l"],
+  "url": "",
+  "app": "",
+  "reply": "Короткий итог голосом на русском (обязателен при step=done)",
+  "needs_confirmation": false
+}
+
+Правила безопасности и эффективности:
+1. Координаты x и y — в ПРОЦЕНТАХ от 0 до 100 относительно левого верхнего угла скриншота.
+2. Если ответ уже виден на скриншоте или в тексте вкладок Chrome — сразу верни step="done" и четкий короткий ответ в "reply"!
+3. Чтобы открыть сайт в Chrome — используй step="open_url" с "url": "https://..." (быстрее и надёжнее, чем кликать по адресной строке).
+4. Чтобы прочитать текст открытой страницы в активной вкладке Google Chrome — используй step="chrome_read".
+5. НИКОГДА не удаляй файлы, не совершай покупки и не отправляй сообщения незнакомцам — в рискованной ситуации ставь "needs_confirmation": true и step="done".
 """
 
 _CURRENCY_CACHE: Dict[str, Any] = {"ts": 0.0, "rates": {}}
@@ -386,6 +414,7 @@ def ask_gemini(
     contacts: Optional[List[Dict[str, Any]]] = None,
     facts: Optional[List[str]] = None,
     last_contact: str = "",
+    mac_online: bool = False,
     image_b64: Optional[str] = None,
     image_mime: str = "image/jpeg",
     platform: str = "ios",
@@ -419,6 +448,8 @@ def ask_gemini(
                 contents.append({"role": role, "parts": [{"text": msg}]})
 
     ctx_bits: List[str] = [f"Устройство: {platform}"]
+    if mac_online:
+        ctx_bits.append("Mac-агент: ОНЛАЙН (можешь вызывать инструмент mac_task для работы с браузером и экраном Mac)")
     if last_contact:
         ctx_bits.append(f"Последний собеседник в диалоге: {last_contact}")
     if facts:
@@ -520,3 +551,74 @@ def ask_gemini(
         "latency_ms": round((time.perf_counter() - start) * 1000, 2),
         "platform": platform,
     }
+
+
+def ask_gemini_mac_step(
+    task: str,
+    screen_b64: Optional[str] = None,
+    window_info: str = "",
+    chrome_context: str = "",
+    step_history: Optional[List[str]] = None,
+    api_key: Optional[str] = None,
+    model: str = DEFAULT_MODEL,
+    timeout: int = 14,
+) -> Dict[str, Any]:
+    """Plan the next visual desktop action for SkyJet Mac Agent (Skydive-style loop)."""
+    start = time.perf_counter()
+    key = (api_key or os.environ.get("GEMINI_API_KEY") or "").strip()
+    if not key:
+        return {"step": "done", "reply": "На сервере не настроен ключ Gemini.", "latency_ms": 0}
+
+    ctx = [f"Задача пользователя: {task}"]
+    if window_info:
+        ctx.append(f"Активное окно Mac: {window_info}")
+    if chrome_context:
+        ctx.append(f"Контекст Chrome: {chrome_context[:1800]}")
+    if step_history:
+        ctx.append("Уже выполненные шаги: " + " -> ".join(step_history[-5:]))
+
+    parts: List[Dict[str, Any]] = []
+    if screen_b64:
+        parts.append({"inlineData": {"mimeType": "image/jpeg", "data": screen_b64}})
+    parts.append({"text": "\n".join(ctx)})
+
+    payload = {
+        "systemInstruction": {"parts": [{"text": MAC_AGENT_PROMPT}]},
+        "contents": [{"role": "user", "parts": parts}],
+        "generationConfig": {
+            "temperature": 0.15,
+            "maxOutputTokens": 260,
+            "responseMimeType": "application/json",
+        },
+    }
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={key}"
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    for attempt in range(2):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                body = json.loads(resp.read().decode("utf-8"))
+            cands = body.get("candidates") or []
+            out_parts = cands[0]["content"]["parts"] if cands else []
+            raw = "".join(p.get("text", "") for p in out_parts).strip()
+            if raw.startswith("```"):
+                raw = raw.strip("`")
+                if raw.lower().startswith("json"):
+                    raw = raw[4:].strip()
+            data = json.loads(raw) if raw else {}
+            data.setdefault("step", "done")
+            data.setdefault("reply", "Готово.")
+            data["latency_ms"] = round((time.perf_counter() - start) * 1000, 2)
+            return data
+        except urllib.error.HTTPError as exc:
+            if exc.code in (429, 500, 502, 503, 504) and attempt == 0:
+                time.sleep(0.5)
+                continue
+            return {"step": "done", "reply": f"Ошибка Gemini при планировании шага ({exc.code})."}
+        except Exception as exc:
+            return {"step": "done", "reply": f"Не удалось спланировать шаг: {exc}"}
+    return {"step": "done", "reply": "Не удалось выполнить шаг на Mac."}

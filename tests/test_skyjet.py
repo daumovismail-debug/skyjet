@@ -6,13 +6,14 @@ import json
 import os
 import tempfile
 import threading
+import time
 import unittest
 import urllib.request
 from pathlib import Path
 from unittest import mock
 
 import server as skyjet_server
-from build_shortcut import build_shortcut_plist
+from build_shortcut import build_screen_shortcut_plist, build_shortcut_plist
 from gemini_client import ask_gemini, parse_gemini_json
 from memory_engine import BrainMemory
 from router import check_voice_guard, route_ios_shortcut_action, route_local_command
@@ -638,6 +639,111 @@ class TestBrainMemoryUnit(unittest.TestCase):
                         data = json.loads(resp.read().decode("utf-8"))
                 self.assertEqual(data["action"], "speak")
                 self.assertIn("музыку", data["reply"])
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+    def test_v5_vision_pointer_safety_gate_mac_bridge_and_screen_shortcut(self) -> None:
+        # 1. Verify 'Комета Экран' shortcut plist has screenshot -> resize -> convert -> base64 -> dictate -> showwebpage
+        scr_plist = build_screen_shortcut_plist()
+        scr_ids = [a["WFWorkflowActionIdentifier"] for a in scr_plist["WFWorkflowActions"]]
+        self.assertEqual(scr_ids[0], "is.workflow.actions.dismisssiri")
+        for req_id in (
+            "is.workflow.actions.takescreenshot",
+            "is.workflow.actions.image.resize",
+            "is.workflow.actions.image.convert",
+            "is.workflow.actions.base64encode",
+            "is.workflow.actions.dictatetext",
+            "is.workflow.actions.showwebpage",
+        ):
+            self.assertIn(req_id, scr_ids)
+        self.assertNotIn("is.workflow.actions.ask", scr_ids)
+
+        with tempfile.TemporaryDirectory() as td:
+            srv = create_server(
+                host="127.0.0.1",
+                port=0,
+                macros_path=Path(td) / "m.json",
+                habits_path=Path(td) / "h.json",
+                contacts_path=Path(td) / "c.json",
+                brain_path=Path(td) / "b.json",
+            )
+            port = srv.server_address[1]
+            base = f"http://127.0.0.1:{port}"
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            try:
+                def post(path: str, payload: dict) -> dict:
+                    req = urllib.request.Request(
+                        base + path,
+                        data=json.dumps(payload).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req, timeout=8) as r:
+                        return json.loads(r.read().decode("utf-8"))
+
+                # 2. Vision Mentor Pointer -> creates /api/vision/<id> HTML page with red pointer at (x%, y%)
+                fake_vision = {
+                    "engine": "gemini",
+                    "intent": "ai_plan",
+                    "reply": "Нажми кнопку Музыка в центре экрана.",
+                    "tools": [{"tool": "screen_pointer", "x": 42, "y": 68, "label": "Музыка"}],
+                    "actions": [],
+                    "needs_confirmation": False,
+                    "latency_ms": 110.0,
+                }
+                with mock.patch.object(skyjet_server, "ask_gemini", return_value=fake_vision):
+                    v_res = post(
+                        "/api/shortcut",
+                        {"text": "Куда тут нажать?", "screenshot": "AAAA", "screenshotMime": "image/jpeg", "sessionId": "v5-s"},
+                    )
+                self.assertEqual(v_res["action"], "show_guide")
+                self.assertIn("/api/vision/", v_res["url"])
+                with urllib.request.urlopen(v_res["url"], timeout=5) as vr:
+                    v_html = vr.read().decode("utf-8")
+                self.assertIn("left:42.0%;top:68.0%", v_html)
+                self.assertIn("Музыка", v_html)
+
+                # 3. Safety Gate: multi-recipient WhatsApp asks confirmation -> "Да" confirms!
+                sg1 = post(
+                    "/api/shortcut",
+                    {"text": "Напиши маме и папе Привет", "sessionId": "sg-s"},
+                )
+                self.assertTrue(sg1.get("awaiting_confirmation"))
+                self.assertIn("Подтверди", sg1["reply"])
+
+                sg_ok = post("/api/shortcut", {"text": "Да", "sessionId": "sg-s"})
+                self.assertTrue(sg_ok.get("confirmed"))
+                self.assertIn("Подтверждено", sg_ok["reply"])
+
+                # Cancellation path
+                post("/api/shortcut", {"text": "Напиши маме и папе Пока", "sessionId": "sg-s2"})
+                sg_no = post("/api/shortcut", {"text": "Отмена", "sessionId": "sg-s2"})
+                self.assertIn("отменил", sg_no["reply"].lower())
+
+                # 4. Mac Skydive Bridge end-to-end (heartbeat -> iPhone task -> Mac poll -> Mac result -> iPhone reply)
+                hb = post("/api/mac/heartbeat", {"host": "Ismail-Mac", "active_app": "Google Chrome"})
+                self.assertTrue(hb["online"])
+
+                mac_out: dict = {}
+
+                def fake_mac_worker() -> None:
+                    with urllib.request.urlopen(base + "/api/mac/poll?wait=4", timeout=8) as pr:
+                        polled = json.loads(pr.read().decode("utf-8"))
+                    t_obj = polled.get("task")
+                    if t_obj:
+                        mac_out["task"] = t_obj["task"]
+                        post("/api/mac/result", {"task_id": t_obj["task_id"], "ok": True, "reply": "На экране открыт Chrome."})
+
+                worker = threading.Thread(target=fake_mac_worker, daemon=True)
+                worker.start()
+                time.sleep(0.08)
+                iphone_res = post("/api/shortcut", {"text": "На маке посмотри что на экране", "sessionId": "mac-s"})
+                worker.join(timeout=4)
+                self.assertEqual(iphone_res["engine"], "mac_agent")
+                self.assertEqual(iphone_res["reply"], "На экране открыт Chrome.")
+                self.assertEqual(mac_out.get("task"), "посмотри что на экране")
             finally:
                 srv.shutdown()
                 srv.server_close()

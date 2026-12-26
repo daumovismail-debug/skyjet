@@ -62,7 +62,10 @@ class BrainMemory:
             "thoughts": [],       # [{"id": ..., "text": ..., "tags": [...], "created_at": ...}]
             "patterns": [],       # [{"prefix": "передай", "tool": "send_whatsapp", "count": 2, "compiled": True}]
             "qa_cache": {},       # norm_query -> {"reply": ..., "ts": float, "hits": int}
-            "sessions": {},       # session_id -> {"history": [...], "last_contact": str, "last_app": str}
+            "sessions": {},       # session_id -> {"history": [...], "last_contact": str, "last_app": str, "pending_action": dict|None}
+            "settings": {
+                "safety_gate": True,  # Ask confirmation before multi-recipient sends / deletions
+            },
             "stats": {
                 "total_requests": 0,
                 "fast_requests": 0,      # local / cache / compiled pattern (< 50ms)
@@ -241,12 +244,42 @@ class BrainMemory:
         with self._lock:
             sess = self._state["sessions"].get(sid)
             if not sess:
-                return {"history": [], "last_contact": "", "last_app": ""}
+                return {"history": [], "last_contact": "", "last_app": "", "pending_action": None}
             return {
                 "history": list(sess.get("history") or []),
                 "last_contact": str(sess.get("last_contact") or ""),
                 "last_app": str(sess.get("last_app") or ""),
+                "pending_action": dict(sess["pending_action"]) if isinstance(sess.get("pending_action"), dict) else None,
             }
+
+    def set_pending_action(self, session_id: str, pending: Optional[Dict[str, Any]]) -> None:
+        sid = (session_id or "default").strip()
+        with self._lock:
+            sess = self._state["sessions"].setdefault(
+                sid, {"history": [], "last_contact": "", "last_app": "", "pending_action": None}
+            )
+            sess["pending_action"] = pending
+            self._save_locked()
+
+    def pop_pending_action(self, session_id: str) -> Optional[Dict[str, Any]]:
+        sid = (session_id or "default").strip()
+        with self._lock:
+            sess = self._state["sessions"].get(sid)
+            if not sess or not isinstance(sess.get("pending_action"), dict):
+                return None
+            pending = dict(sess["pending_action"])
+            sess["pending_action"] = None
+            self._save_locked()
+            return pending
+
+    def get_setting(self, key: str, default: Any = None) -> Any:
+        with self._lock:
+            return self._state.setdefault("settings", {"safety_gate": True}).get(key, default)
+
+    def set_setting(self, key: str, value: Any) -> None:
+        with self._lock:
+            self._state.setdefault("settings", {"safety_gate": True})[key] = value
+            self._save_locked()
 
     def update_session(
         self,
@@ -394,6 +427,7 @@ class BrainMemory:
                 "compiled_patterns": compiled_patterns,
                 "facts_count": len(self._state["facts"]),
                 "thoughts_count": len(self._state["thoughts"]),
+                "safety_gate": bool(self._state.get("settings", {}).get("safety_gate", True)),
                 "gist_backup_enabled": bool(os.environ.get("SKYJET_GIST_ID") and os.environ.get("SKYJET_GIST_TOKEN")),
             }
 
