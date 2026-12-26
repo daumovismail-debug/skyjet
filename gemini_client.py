@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gzip
 import json
 import os
 import re
@@ -47,7 +48,7 @@ SYSTEM_PROMPT = """Ты — SkyJet v4.0, сверхбыстрый самообу
 _CURRENCY_CACHE: Dict[str, Any] = {"ts": 0.0, "rates": {}}
 
 
-def resolve_youtube_video(query: str, timeout: float = 3.5) -> Dict[str, str]:
+def resolve_youtube_video(query: str, timeout: float = 4.5) -> Dict[str, str]:
     """Find the top real YouTube videoId for instant playback instead of a search page."""
     clean_q = (query or "").strip()
     encoded = urllib.parse.quote(clean_q)
@@ -58,12 +59,20 @@ def resolve_youtube_video(query: str, timeout: float = 3.5) -> Dict[str, str]:
         req = urllib.request.Request(
             fallback_url,
             headers={
-                "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36",
+                "User-Agent": (
+                    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+                    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+                ),
                 "Accept-Language": "ru-RU,ru;q=0.9,en;q=0.8",
+                "Accept-Encoding": "gzip",
+                "Cookie": "SOCS=CAESEwgDEgk0ODE3Nzk3MjQaAmVuIAEaBgiA_LyaBg; CONSENT=YES+cb",
             },
         )
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            html = resp.read(350_000).decode("utf-8", "ignore")
+            raw = resp.read(3_500_000)
+            if (resp.headers.get("Content-Encoding") or "").lower() == "gzip":
+                raw = gzip.decompress(raw)
+        html = raw.decode("utf-8", "ignore")
         m = re.search(r'"videoRenderer":\{"videoId":"([a-zA-Z0-9_-]{11})"', html)
         if not m:
             m = re.search(r'"videoId":"([a-zA-Z0-9_-]{11})"', html)

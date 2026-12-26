@@ -357,6 +357,11 @@ class TestLiveHTTPServer(unittest.TestCase):
             self.assertEqual(hresp.headers.get("Content-Type"), "application/x-apple-shortcuts")
             self.assertEqual(hresp.headers.get("X-Content-Type-Options"), "nosniff")
 
+        head_ru = urllib.request.Request(self.base + "/%D0%9A%D0%BE%D0%BC%D0%B5%D1%82%D0%B0.shortcut", method="HEAD")
+        with urllib.request.urlopen(head_ru, timeout=5) as hresp_ru:
+            self.assertEqual(hresp_ru.status, 200)
+            self.assertEqual(hresp_ru.headers.get("Content-Type"), "application/x-apple-shortcuts")
+
         st1, d1 = self._post_json(
             "/api/shortcut",
             {"text": "Отправь маме в WhatsApp Привет"},

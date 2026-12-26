@@ -317,7 +317,7 @@ class SkyJetHandler(BaseHTTPRequestHandler):
         if path in ("/ios", "/ios/"):
             rel = "ios.html"
         else:
-            rel = "index.html" if path in ("/", "") else path.lstrip("/")
+            rel = "index.html" if path in ("/", "") else unquote(path).lstrip("/")
         candidate = (STATIC_DIR / rel).resolve()
         if not str(candidate).startswith(str(STATIC_DIR.resolve())) or not candidate.is_file():
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
@@ -359,8 +359,12 @@ class SkyJetHandler(BaseHTTPRequestHandler):
 
         self.send_response(HTTPStatus.OK)
         if is_binary:
+            ascii_name = candidate.name if candidate.name.isascii() else "SkyJet.shortcut"
             self.send_header("Content-Type", mime)
-            self.send_header("Content-Disposition", f'attachment; filename="{candidate.name}"')
+            self.send_header(
+                "Content-Disposition",
+                f'attachment; filename="{ascii_name}"; filename*=UTF-8\'\'{quote(candidate.name)}',
+            )
             self.send_header("X-Content-Type-Options", "nosniff")
         else:
             self.send_header("Content-Type", f"{mime or 'application/octet-stream'}; charset=utf-8")
