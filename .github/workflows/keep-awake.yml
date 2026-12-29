@@ -1,13 +1,10 @@
 name: Keep SkyJet Awake
 
+# Paused by owner request (2026-12-30). Uncomment schedule to re-enable 24/7 keep-awake.
 on:
-  schedule:
-    # Run every 5 minutes so even with GitHub cron jitter Render never hits the 15-min sleep cutoff
-    - cron: "*/5 * * * *"
+  # schedule:
+  #   - cron: "*/5 * * * *"
   workflow_dispatch:
-  push:
-    paths:
-      - ".github/workflows/keep-awake.yml"
 
 jobs:
   ping:
